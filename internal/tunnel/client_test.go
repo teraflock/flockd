@@ -1138,3 +1138,59 @@ func TestSendBudgetReachesCoordinatorOnce(t *testing.T) {
 		}
 	}
 }
+
+// Every token chunk carries the count so far (the whole prompt, and the
+// completion up to that chunk), so a coordinator whose time limit cuts
+// the answer off can still close it out and bill it. The done chunk
+// carries the final count, as it always has.
+func TestTokenChunksCarryRunningUsage(t *testing.T) {
+	h := newHarness(t, nil)
+	_, acks, tokens, err := h.coord.Dispatch(fakecoord.DispatchOpts{
+		ModelID:  "mock-8b",
+		Kind:     typesv1.RequestKind_REQUEST_KIND_CHAT,
+		Messages: []*typesv1.ChatMessage{{Role: "user", Content: "hello mesh"}},
+		Params:   &typesv1.GenerationParams{Seed: 7, MaxTokens: 12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ack := <-acks:
+		if !ack.GetAccepted() {
+			t.Fatalf("dispatch rejected: %s", ack.GetRejectReason())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no ack")
+	}
+	var prompt, last uint32
+	n := 0
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case c := <-tokens:
+			u := c.GetUsage()
+			if c.GetDone() {
+				if n == 0 {
+					t.Fatal("no token chunks before done")
+				}
+				if u.GetPromptTokens() != prompt || u.GetCompletionTokens() != last {
+					t.Fatalf("final usage %+v, last running count was prompt %d completion %d", u, prompt, last)
+				}
+				return
+			}
+			n++
+			if u == nil {
+				t.Fatalf("chunk %d has no running usage", n)
+			}
+			if u.GetPromptTokens() == 0 || (prompt != 0 && u.GetPromptTokens() != prompt) {
+				t.Fatalf("chunk %d: prompt tokens %d (earlier %d); it is the whole prompt on every chunk", n, u.GetPromptTokens(), prompt)
+			}
+			if u.GetCompletionTokens() != uint32(n) {
+				t.Fatalf("chunk %d: completion so far = %d", n, u.GetCompletionTokens())
+			}
+			prompt, last = u.GetPromptTokens(), u.GetCompletionTokens()
+		case <-deadline:
+			t.Fatal("timed out")
+		}
+	}
+}

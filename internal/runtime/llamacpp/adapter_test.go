@@ -337,3 +337,78 @@ func TestNoMaxTokensIsNotSent(t *testing.T) {
 		})
 	}
 }
+
+// llama-server, asked with timings_per_token, puts the counts so far on
+// every chunk: prompt_n evaluated plus cache_n reused is the prompt, and
+// predicted_n the completion. The adapter asks for them and hands them on
+// as Chunk.Running; the final Usage still comes from the usage frame.
+func TestRunningUsageComesFromPerChunkTimings(t *testing.T) {
+	var asked map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&asked); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Shapes recorded from llamacpp-b11382-3: a role chunk with no
+		// timings, token chunks with them, the finish chunk without,
+		// then the usage frame.
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"role":"assistant","content":null},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"content":"Aug"},"finish_reason":null}],"timings":{"prompt_n":1,"cache_n":30,"predicted_n":1}}
+
+data: {"choices":[{"delta":{"content":"ustus"},"finish_reason":null}],"timings":{"prompt_n":1,"cache_n":30,"predicted_n":2}}
+
+data: {"choices":[{"delta":{"content":"."},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":3},"timings":{"prompt_n":1,"cache_n":30,"predicted_n":3}}
+
+data: [DONE]
+
+`)
+	}))
+	defer srv.Close()
+	ts, err := testInstance(t, srv.URL).Complete(context.Background(), rt.CompletionRequest{
+		Kind:     rt.KindChat,
+		Messages: []rt.Message{{Role: "user", Content: "hi"}},
+		Params:   rt.GenerationParams{Seed: 7},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+	if asked["timings_per_token"] != true {
+		t.Errorf("timings_per_token = %v, want it asked for", asked["timings_per_token"])
+	}
+	var running []*rt.Usage
+	var final *rt.Usage
+	for {
+		c, rerr := ts.Recv()
+		if rerr != nil {
+			break
+		}
+		if c.Done {
+			final = c.Usage
+			if c.Running != nil {
+				t.Errorf("done chunk has a running count %+v", c.Running)
+			}
+			continue
+		}
+		running = append(running, c.Running)
+	}
+	if len(running) != 3 {
+		t.Fatalf("%d token chunks, want 3", len(running))
+	}
+	for i, want := range []rt.Usage{{PromptTokens: 31, CompletionTokens: 1}, {PromptTokens: 31, CompletionTokens: 2}} {
+		if running[i] == nil || *running[i] != want {
+			t.Errorf("chunk %d running = %+v, want %+v", i, running[i], want)
+		}
+	}
+	if running[2] != nil {
+		t.Errorf("a chunk without timings got a running count %+v", running[2])
+	}
+	if final == nil || final.PromptTokens != 31 || final.CompletionTokens != 3 {
+		t.Errorf("final usage = %+v", final)
+	}
+}

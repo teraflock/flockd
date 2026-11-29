@@ -503,6 +503,10 @@ type oaChatRequest struct {
 	FrequencyPenalty *float64     `json:"frequency_penalty,omitempty"`
 	PresencePenalty  *float64     `json:"presence_penalty,omitempty"`
 	StreamOptions    *oaStreamOpt `json:"stream_options,omitempty"`
+	// llama-server's own extension: every chunk then carries `timings`
+	// with the token counts so far (see oaStreamChunk.Timings). A build
+	// that does not know the field ignores it.
+	TimingsPerToken bool `json:"timings_per_token,omitempty"`
 }
 
 type oaStreamOpt struct {
@@ -522,6 +526,16 @@ type oaStreamChunk struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
+	// Timings is on every chunk of a request sent with timings_per_token.
+	// prompt_n is the prompt tokens evaluated for this request and cache_n
+	// those reused from the slot's cache: together they are the final
+	// usage's prompt_tokens. predicted_n is the completion so far.
+	// (Checked against llamacpp-b11382-3, 2026-11-29.)
+	Timings *struct {
+		PromptN    int `json:"prompt_n"`
+		CacheN     int `json:"cache_n"`
+		PredictedN int `json:"predicted_n"`
+	} `json:"timings"`
 }
 
 func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
@@ -537,6 +551,7 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		StreamOptions: &oaStreamOpt{
 			IncludeUsage: true,
 		},
+		TimingsPerToken: true,
 	}
 	body.Temperature = &req.Params.Temperature
 	if req.Params.TopP > 0 {
@@ -596,6 +611,10 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 		if c.Usage != nil {
 			usage = &rt.Usage{PromptTokens: c.Usage.PromptTokens, CompletionTokens: c.Usage.CompletionTokens}
 		}
+		var running *rt.Usage
+		if t := c.Timings; t != nil && t.PredictedN > 0 {
+			running = &rt.Usage{PromptTokens: t.PromptN + t.CacheN, CompletionTokens: t.PredictedN}
+		}
 		for _, choice := range c.Choices {
 			delta := choice.Delta.Content
 			if delta == "" {
@@ -605,7 +624,7 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 			// --reasoning-format note in Load): one chunk per SSE delta,
 			// one token each, whichever field(s) it carries.
 			if delta != "" || choice.Delta.ReasoningContent != "" {
-				if !send(ctx, ch, rt.Chunk{Delta: delta, Reasoning: choice.Delta.ReasoningContent, TokenCount: 1}) {
+				if !send(ctx, ch, rt.Chunk{Delta: delta, Reasoning: choice.Delta.ReasoningContent, TokenCount: 1, Running: running}) {
 					return
 				}
 			}

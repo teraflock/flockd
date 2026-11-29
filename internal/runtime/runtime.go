@@ -264,10 +264,18 @@ type Chunk struct {
 	TokenCount   int
 	Done         bool
 	FinishReason string // "stop", "length", "cancelled", "error"
-	Usage        *Usage
-	Embeddings   [][]float32
-	Decision     []DecisionAnswer // KindDecision: one per question, in order
-	Err          string
+	// Usage is the final count, on the Done chunk.
+	Usage *Usage
+	// Running is the count so far, on a chunk that is not Done, when the
+	// runtime reports one: the whole prompt, and the completion tokens
+	// generated up to and including this chunk. The tunnel relays it so
+	// the coordinator can close out and bill an answer its time limit
+	// cuts off (proto design note 2026-11-29-running-usage). Nothing on
+	// the node reads it.
+	Running    *Usage
+	Embeddings [][]float32
+	Decision   []DecisionAnswer // KindDecision: one per question, in order
+	Err        string
 }
 
 type Usage struct {

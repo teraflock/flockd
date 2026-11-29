@@ -125,6 +125,7 @@ func (i *mockInstance) Complete(ctx context.Context, req CompletionRequest) (Tok
 			if thinking {
 				chunk = Chunk{Reasoning: word + " ", TokenCount: 1}
 			}
+			chunk.Running = &Usage{PromptTokens: promptTokens, CompletionTokens: n + 1}
 			i.tokTimes.record(time.Now())
 			select {
 			case ch <- chunk:

@@ -623,16 +623,31 @@ func (c *Client) runDispatch(ctx context.Context, ss *sessionStream, d *tunnelv1
 			FinishReason: finishToProto(chunk.FinishReason),
 			Error:        chunk.Err,
 		}
-		if chunk.Usage != nil {
+		// The final count on the done chunk; before that, the count so
+		// far when the runtime gives one, so the coordinator can close
+		// out an answer its time limit cuts off.
+		if u := usageOn(chunk); u != nil {
 			tc.Usage = &typesv1.Usage{
-				PromptTokens:     uint32(chunk.Usage.PromptTokens),
-				CompletionTokens: uint32(chunk.Usage.CompletionTokens),
+				PromptTokens:     uint32(u.PromptTokens),
+				CompletionTokens: uint32(u.CompletionTokens),
 			}
 		}
 		if err := ss.send(&tunnelv1.NodeMessage{Msg: &tunnelv1.NodeMessage_TokenChunk{TokenChunk: tc}}); err != nil {
 			return // session died; reconnect loop takes over
 		}
 	}
+}
+
+// usageOn is the usage a chunk goes out with: the final one when it has
+// it, else the running one on a chunk that is not done.
+func usageOn(chunk rt.Chunk) *rt.Usage {
+	if chunk.Usage != nil {
+		return chunk.Usage
+	}
+	if !chunk.Done {
+		return chunk.Running
+	}
+	return nil
 }
 
 func (*Client) relayEmbedding(ss *sessionStream, id string, stream rt.TokenStream) {
