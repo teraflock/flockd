@@ -159,7 +159,7 @@ type doctorEnv struct {
 const (
 	doctorStatusTimeout   = 3 * time.Second
 	doctorAPITimeout      = 4 * time.Second
-	doctorServiceTimeout  = 8 * time.Second // Windows asks PowerShell, which starts slowly
+	doctorServiceTimeout  = 8 * time.Second // generous: Windows answers through schtasks
 	doctorFlockdTimeout   = 4 * time.Second
 	doctorDetectTimeout   = 10 * time.Second
 	doctorManifestTimeout = 6 * time.Second

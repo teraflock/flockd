@@ -1,5 +1,5 @@
-// Package quietexec starts helper programs (nvidia-smi, PowerShell,
-// schtasks) without putting a window on the operator's screen.
+// Package quietexec starts helper programs (nvidia-smi, schtasks) without
+// putting a window on the operator's screen.
 //
 // Why it exists: release builds of flockd.exe are GUI-subsystem programs
 // (.goreleaser.yaml, cmd/flockd/console_windows.go), so the daemon has no

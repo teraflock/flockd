@@ -115,3 +115,49 @@ func execCalls(t *testing.T, path string) []execCall {
 	})
 	return out
 }
+
+// PowerShell is not started by anything that ships. A hidden PowerShell
+// child of an unsigned program is what antivirus behaviour models are
+// trained on (Defender removed the desktop app on a Windows machine on
+// 2026-11-28), it starts slowly, and it is switched off or restricted on
+// managed machines. The two things it was used for have direct
+// replacements: internal/svc reads the task state from schtasks and
+// internal/hardware lists display adapters through the device installer.
+func TestNothingStartsPowerShell(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, top := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			name := d.Name()
+			if d.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				return nil
+			}
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, path)
+			ast.Inspect(f, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				text := strings.ToLower(lit.Value)
+				if strings.Contains(text, "powershell") || strings.Contains(text, "pwsh") {
+					t.Errorf("%s:%d: a string names PowerShell (%s); nothing that ships may start it", filepath.ToSlash(rel), fset.Position(lit.Pos()).Line, lit.Value)
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -72,21 +72,81 @@ func TestUTF16LEBOM(t *testing.T) {
 	}
 }
 
-func TestParseTaskState(t *testing.T) {
-	cases := map[string]Status{
-		"Running\r\n":      StatusRunning,
-		"Ready\r\n":        StatusStopped,
-		"Disabled":         StatusStopped,
-		"Queued\n":         StatusStopped,
-		"NotInstalled\r\n": StatusNotInstalled,
-		"":                 StatusUnknown,
-		"Unknown\r\n":      StatusUnknown,
+// Rows as `schtasks /Query /TN flockd /FO CSV /NH /V` prints them. Only
+// the seventh field is read, so the text around it may be in any language.
+func TestParseTaskQuery(t *testing.T) {
+	const (
+		running  = `"PC","\flockd","N/A","Running","Interactive only","11/29/2026 9:14:02 AM","267009","PC\ander","C:\Users\ander\.teraflock\bin\flockd.exe --log-file ""C:\Users\ander\a, b\flockd.log""","N/A","Teraflock node daemon","Enabled"` + "\r\n"
+		ready    = `"PC","\flockd","N/A","Ready","Interactive only","11/29/2026 9:14:02 AM","267014","PC\ander","flockd.exe","N/A","Teraflock node daemon","Enabled"` + "\r\n"
+		never    = `"PC","\flockd","N/A","Ready","Interactive only","11/30/1999 12:00:00 AM","267011","PC\ander","flockd.exe","N/A","Teraflock node daemon","Enabled"` + "\r\n"
+		disabled = `"PC","\flockd","N/A","Disabled","Interactive only","11/29/2026 9:14:02 AM","0","PC\ander","flockd.exe","N/A","Teraflock node daemon","Disabled"` + "\r\n"
+		german   = `"PC","\flockd","Nicht zutreffend","Wird ausgeführt","Nur interaktiv","29.11.2026 09:14:02","267009","PC\ander","flockd.exe","Nicht zutreffend","Teraflock node daemon","Aktiviert"` + "\r\n"
+	)
+	cases := []struct {
+		name, out string
+		want      Status
+	}{
+		{"running", running, StatusRunning},
+		{"ended by tera down", ready, StatusStopped},
+		{"never run", never, StatusStopped},
+		{"disabled", disabled, StatusStopped},
+		{"running, German Windows", german, StatusRunning},
+		{"two triggers, one row running", ready + running, StatusRunning},
+		{"nothing printed", "", StatusUnknown},
+		{"not a table", "ERROR: something else\r\n", StatusUnknown},
 	}
-	for in, want := range cases {
-		if got := parseTaskState(in); got != want {
-			t.Errorf("parseTaskState(%q) = %s, want %s", in, got, want)
+	for _, c := range cases {
+		if got := parseTaskQuery([]byte(c.out)); got != c.want {
+			t.Errorf("%s: parseTaskQuery = %s, want %s", c.name, got, c.want)
 		}
 	}
+}
+
+// powershellTaskState is the check Status replaced: Get-ScheduledTask's
+// State, whose names are the same in every display language. The test
+// uses it as the reference; "" when PowerShell cannot be run here.
+func powershellTaskState(ctx context.Context) Status {
+	const script = `$t = Get-ScheduledTask -TaskName '` + taskName + `' -ErrorAction SilentlyContinue; if ($t) { $t.State.ToString() } else { 'NotInstalled' }`
+	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	if err != nil {
+		return ""
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "Running":
+		return StatusRunning
+	case "Ready", "Disabled", "Queued":
+		return StatusStopped
+	case "NotInstalled":
+		return StatusNotInstalled
+	}
+	return StatusUnknown
+}
+
+// sameAsPowerShell fails the test when Status and Get-ScheduledTask
+// disagree about the task at this point.
+func sameAsPowerShell(t *testing.T, ctx context.Context, m *taskManager, when string) Status {
+	t.Helper()
+	want := powershellTaskState(ctx)
+	got, err := m.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status %s: %v", when, err)
+	}
+	if want == "" {
+		t.Logf("%s: Status = %s (PowerShell not usable here, nothing to compare with)", when, got)
+		return got
+	}
+	if got != want {
+		raw, _ := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName, "/FO", "CSV", "/NH", "/V").CombinedOutput()
+		t.Errorf("%s: Status = %s, Get-ScheduledTask says %s; schtasks printed: %s", when, got, want, raw)
+	}
+	return got
+}
+
+// sameAsPowerShellQuiet is Status alone, for a wait loop where the task
+// is changing state and a comparison would race.
+func sameAsPowerShellQuiet(ctx context.Context, m *taskManager) Status {
+	st, _ := m.Status(ctx)
+	return st
 }
 
 // Live smoke test against the real Task Scheduler (runs on the
@@ -103,9 +163,7 @@ func TestTaskManagerLive(t *testing.T) {
 	defer cancel()
 	m := &taskManager{}
 
-	if st, err := m.Status(ctx); err != nil {
-		t.Fatalf("Status before install: %v", err)
-	} else if st != StatusNotInstalled {
+	if st := sameAsPowerShell(t, ctx, m, "before install"); st != StatusNotInstalled {
 		t.Fatalf("a flockd task already exists (state %s); refusing to clobber it", st)
 	}
 
@@ -113,9 +171,10 @@ func TestTaskManagerLive(t *testing.T) {
 	marker := filepath.Join(dir, "ran.txt")
 	bin := filepath.Join(dir, "fake-flockd.cmd")
 	// The task passes --log-file <path>; the fake daemon records that it
-	// ran and what it was given, then sleeps a little so Running is
-	// observable, and exits 0 (no RestartOnFailure retry).
-	script := "@echo started %* > \"" + marker + "\"\r\n@ping -n 4 127.0.0.1 > nul\r\n@exit /b 0\r\n"
+	// ran and what it was given, then stays up long enough for Running to
+	// be seen and for Stop to end a task that is really running, and
+	// exits 0 (no RestartOnFailure retry).
+	script := "@echo started %* > \"" + marker + "\"\r\n@ping -n 40 127.0.0.1 > nul\r\n@exit /b 0\r\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +194,8 @@ func TestTaskManagerLive(t *testing.T) {
 	if _, err := os.Stat(def); err != nil {
 		t.Errorf("definition file not written: %v", err)
 	}
-	if st, err := m.Status(ctx); err != nil || st != StatusStopped {
-		t.Fatalf("Status after install = %s, %v; want stopped", st, err)
+	if st := sameAsPowerShell(t, ctx, m, "after install"); st != StatusStopped {
+		t.Fatalf("Status after install = %s; want stopped", st)
 	}
 	// schtasks /Query is the operator-visible check the issue names.
 	if out, err := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName).CombinedOutput(); err != nil {
@@ -160,25 +219,48 @@ func TestTaskManagerLive(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	// Running is observable while the script pings.
-	if st, err := m.Status(ctx); err != nil {
-		t.Errorf("Status while running: %v", err)
-	} else {
-		t.Logf("state while the fake daemon runs: %s", st)
+	// The script is pinging: the task is running.
+	if st := sameAsPowerShell(t, ctx, m, "while the fake daemon runs"); st != StatusRunning {
+		t.Errorf("Status while the fake daemon runs = %s; want running", st)
 	}
 
 	if err := m.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if st, err := m.Status(ctx); err != nil || st != StatusStopped {
-		t.Errorf("Status after stop = %s, %v; want stopped (disabled)", st, err)
+	if st := sameAsPowerShell(t, ctx, m, "after stop"); st != StatusStopped {
+		t.Errorf("Status after stop = %s; want stopped (disabled)", st)
+	}
+	// Stopping a task that is not running is not an error: tera down on a
+	// node that is already down.
+	if err := m.Stop(ctx); err != nil {
+		t.Errorf("Stop when already stopped: %v", err)
+	}
+	// And it comes back: Start after Stop enables and runs it again.
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start after stop: %v", err)
+	}
+	started := time.Now()
+	for {
+		if st := sameAsPowerShellQuiet(ctx, m); st == StatusRunning {
+			break
+		}
+		if time.Since(started) > 30*time.Second {
+			t.Fatal("the task did not run again after Stop and Start")
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if err := m.Stop(ctx); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	if st := sameAsPowerShell(t, ctx, m, "after the second stop"); st != StatusStopped {
+		t.Errorf("Status after the second stop = %s; want stopped", st)
 	}
 
 	if err := m.Uninstall(ctx); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	if st, err := m.Status(ctx); err != nil || st != StatusNotInstalled {
-		t.Errorf("Status after uninstall = %s, %v; want not-installed", st, err)
+	if st := sameAsPowerShell(t, ctx, m, "after uninstall"); st != StatusNotInstalled {
+		t.Errorf("Status after uninstall = %s; want not-installed", st)
 	}
 	if out, err := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName).CombinedOutput(); err == nil {
 		t.Errorf("schtasks still finds the task after uninstall: %s", out)

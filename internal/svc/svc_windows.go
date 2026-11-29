@@ -3,11 +3,14 @@
 package svc
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -35,9 +38,10 @@ import (
 // (renderTaskXML, tested) and registered with schtasks /Create /XML —
 // no COM binding, no cgo. Start/Stop enable+run / end+disable the task,
 // so `tera down` also stops it from coming back at the next logon, like
-// `systemctl --user disable --now`. Status asks PowerShell for the
-// task's State enum, whose name is locale-invariant (schtasks /Query
-// prints localized strings). The daemon's output goes to Options.LogPath
+// `systemctl --user disable --now`. Status asks schtasks too and reads
+// only what does not depend on the display language (see Status); no
+// PowerShell is started anywhere here. The daemon's output goes to
+// Options.LogPath
 // through flockd's --log-file flag: a task has no console, so there is
 // nothing to redirect otherwise, and `tera up` tails that same file when
 // the daemon fails to come up.
@@ -260,10 +264,11 @@ func (m *taskManager) Stop(ctx context.Context) error {
 	if st == StatusNotInstalled {
 		return errors.New("svc: flockd task is not installed (run `tera up`)")
 	}
-	if st == StatusRunning {
-		if _, err := schtasks(ctx, "/End", "/TN", taskName); err != nil {
-			return err
-		}
+	// The task is ended whatever Status said, so that a running daemon is
+	// never left behind a "stopped" answer; a failure only counts when the
+	// task was seen running.
+	if _, err := schtasks(ctx, "/End", "/TN", taskName); err != nil && st == StatusRunning {
+		return err
 	}
 	if _, err := schtasks(ctx, "/Change", "/TN", taskName, "/DISABLE"); err != nil {
 		return err
@@ -271,32 +276,62 @@ func (m *taskManager) Stop(ctx context.Context) error {
 	return nil
 }
 
-// statusScript prints the task's State enum name, or NotInstalled. The
-// enum's ToString is invariant across display languages, unlike
-// schtasks /Query output.
-const statusScript = `$t = Get-ScheduledTask -TaskName '` + taskName + `' -ErrorAction SilentlyContinue; if ($t) { $t.State.ToString() } else { 'NotInstalled' }`
+// taskRunningResult is SCHED_S_TASK_RUNNING (0x41301) in decimal: what
+// Task Scheduler reports as a task's last result for as long as an
+// instance of it is running.
+const taskRunningResult = "267009"
 
+// lastResultColumn is where "Last Result" sits in a row of
+// `schtasks /Query /FO CSV /V` (HostName, TaskName, Next Run Time, Status,
+// Logon Mode, Last Run Time, Last Result, ...).
+const lastResultColumn = 6
+
+// Status reports whether the task exists and whether it is running,
+// without PowerShell (this used to be a hidden `powershell
+// Get-ScheduledTask`, the kind of child an antivirus behaviour model
+// flags in an unsigned program).
+//
+// schtasks prints its Status column in the display language ("Running",
+// "Wird ausgeführt"), so that column is not read. Two things are, and
+// neither is translated: the exit code, which is non-zero when there is no
+// such task, and the Last Result column, a number that is 267009 while an
+// instance is running. TestTaskManagerLive checks every state against
+// Get-ScheduledTask on a real Task Scheduler.
 func (*taskManager) Status(ctx context.Context) (Status, error) {
-	out, err := quietexec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", statusScript).Output()
+	out, err := quietexec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName, "/FO", "CSV", "/NH", "/V").Output()
 	if err != nil {
-		return StatusUnknown, fmt.Errorf("svc: Get-ScheduledTask: %w", err)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			// schtasks ran and found no task of that name.
+			return StatusNotInstalled, nil
+		}
+		return StatusUnknown, fmt.Errorf("svc: schtasks /Query: %w", err)
 	}
-	return parseTaskState(string(out)), nil
+	return parseTaskQuery(out), nil
 }
 
-// parseTaskState maps the Microsoft.PowerShell.Cmdletization.GeneratedTypes
-// .ScheduledTask.StateEnum name (Unknown, Disabled, Queued, Ready,
-// Running) to a Status. Disabled/Ready/Queued are all "installed, not
-// running"; Unknown is what the scheduler itself reports when it cannot
-// tell, and is kept as such.
-func parseTaskState(out string) Status {
-	switch strings.TrimSpace(out) {
-	case "Running":
-		return StatusRunning
-	case "Ready", "Disabled", "Queued":
-		return StatusStopped
-	case "NotInstalled":
-		return StatusNotInstalled
+// parseTaskQuery reads the rows schtasks printed for the task (one per
+// trigger). Running when any row carries the running result, stopped when
+// there are rows and none does (ready, disabled and queued are all
+// "installed, not running"), unknown when nothing could be read.
+func parseTaskQuery(out []byte) Status {
+	r := csv.NewReader(bytes.NewReader(out))
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+	st := StatusUnknown
+	for {
+		rec, err := r.Read()
+		if err != nil {
+			// io.EOF, or a row the reader could not make sense of: what
+			// was read so far stands.
+			return st
+		}
+		if len(rec) <= lastResultColumn {
+			continue
+		}
+		if strings.TrimSpace(rec[lastResultColumn]) == taskRunningResult {
+			return StatusRunning
+		}
+		st = StatusStopped
 	}
-	return StatusUnknown
 }
