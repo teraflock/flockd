@@ -672,8 +672,11 @@ type ModelRow struct {
 
 	// IdleSince Present while loaded and not serving; the daemon unloads the instance after `idle_unload_seconds` (default model exempt).
 	IdleSince *time.Time `json:"idle_since,omitempty"`
-	LastUsed  time.Time  `json:"last_used"`
-	Loaded    bool       `json:"loaded"`
+
+	// ImageInput The loaded instance takes image input: the model has a vision projector and the runtime loaded it. Present (true) only while the model is loaded that way; a chat request may then carry `image_url` content parts.
+	ImageInput *bool     `json:"image_input,omitempty"`
+	LastUsed   time.Time `json:"last_used"`
+	Loaded     bool      `json:"loaded"`
 
 	// LoadedMb Measured memory footprint; present only while loaded.
 	LoadedMb *int64 `json:"loaded_mb,omitempty"`

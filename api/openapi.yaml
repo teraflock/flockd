@@ -459,6 +459,15 @@ paths:
         for stream chunks — and is absent when the model produced none.
         Reasoning tokens count in `usage.completion_tokens`. Models whose
         thinking llama.cpp cannot parse still return it inline in `content`.
+
+        Message content is a string or the OpenAI list of content parts.
+        Text parts are joined with a newline. A model whose row in
+        `GET /api/v1/models` has `image_input` takes `image_url` parts:
+        the image is sent in the request as a `data:` URL (PNG or JPEG, at
+        most 4 per request, 10 MiB and 36 megapixels each); image URLs are
+        not fetched. An image for a model without `image_input` is a 400
+        `unsupported_content_type`. Same shapes, limits and error codes
+        as the mesh gateway.
       security: []
       requestBody:
         required: true
@@ -1090,6 +1099,13 @@ components:
             against the budget and loads re-download it.
         loaded: { type: boolean }
         default: { type: boolean }
+        image_input:
+          type: boolean
+          description: >
+            The loaded instance takes image input: the model has a vision
+            projector and the runtime loaded it. Present (true) only while
+            the model is loaded that way; a chat request may then carry
+            `image_url` content parts.
         path:
           type: string
           description: Absolute artifact path; present when the file exists.

@@ -235,6 +235,10 @@ func (s *Server) ListModels(w http.ResponseWriter, _ *http.Request) {
 			t := u.LastUsed
 			row.IdleSince = &t
 		}
+		if s.deps.Engine.TakesImages(row.Id) {
+			yes := true
+			row.ImageInput = &yes
+		}
 	}
 	rows := []gen.ModelRow{}
 	if s.deps.Models != nil {

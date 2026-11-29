@@ -53,14 +53,25 @@ func writeEngineError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
 	case errors.Is(err, engine.ErrModelNotFound):
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", err.Error())
+	case errors.Is(err, rt.ErrNoImageInput):
+		// Same code as the mesh gateway's answer for such a model.
+		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_content_type",
+			"the loaded model does not take image input: it has no vision projector (models that do show image_input in GET /api/v1/models). Send text only")
 	default:
 		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 	}
 }
 
+// oaMessage is one request message. content is a string or the OpenAI
+// list of content parts; see content.go.
 type oaMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Content string
+	// parts is the content in order when the message carries an image;
+	// nil for a text-only message.
+	parts []rt.ContentPart
+	// problem is why the content cannot be served, reported as a 400.
+	problem string
 }
 
 type oaChatRequest struct {
@@ -153,13 +164,21 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 		Object  string `json:"object"`
 		Created int64  `json:"created"`
 		OwnedBy string `json:"owned_by"`
+		// InputModalities is what a message to the model may carry, the
+		// field the mesh gateway publishes: ["text"], or ["text","image"]
+		// when the loaded instance has its vision projector.
+		InputModalities []string `json:"input_modalities"`
 	}
 	out := struct {
 		Object string  `json:"object"`
 		Data   []model `json:"data"`
 	}{Object: "list"}
 	for _, m := range s.deps.Engine.Models() {
-		out.Data = append(out.Data, model{ID: m.Spec.ID, Object: "model", Created: s.start.Unix(), OwnedBy: "teraflock"})
+		modalities := []string{"text"}
+		if rt.TakesImages(m.Instance) {
+			modalities = append(modalities, "image")
+		}
+		out.Data = append(out.Data, model{ID: m.Spec.ID, Object: "model", Created: s.start.Unix(), OwnedBy: "teraflock", InputModalities: modalities})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -168,12 +187,22 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var req oaChatRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBody)).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large",
+				fmt.Sprintf("request body exceeds %d MiB", maxChatBody>>20))
+			return
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
 		return
 	}
 	if len(req.Messages) == 0 {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages is required")
+		return
+	}
+	if code, msg := checkContent(req.Messages); code != "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", code, msg)
 		return
 	}
 	creq := rt.CompletionRequest{
@@ -183,7 +212,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Params: req.params(),
 	}
 	for _, m := range req.Messages {
-		creq.Messages = append(creq.Messages, rt.Message{Role: m.Role, Content: m.Content})
+		creq.Messages = append(creq.Messages, rt.Message{Role: m.Role, Content: m.Content, Parts: m.parts})
 	}
 	s.serveGeneration(w, r, req, creq, "chat.completion")
 }
