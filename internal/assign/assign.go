@@ -246,7 +246,7 @@ func (s *Service) admit(ctx context.Context, spec *typesv1.ModelSpec, stage bool
 	s.setPlacement(id, reason)
 	if s.loaded(id) {
 		// Loaded satisfies a stage too: it is on disk and then some.
-		s.report(&typesv1.ModelState{ModelId: id, State: StateReady})
+		s.report(s.readyState(id))
 		return
 	}
 	s.mu.Lock()
@@ -539,7 +539,7 @@ func (s *Service) process(ctx context.Context, id string) {
 	delete(s.pending, id)
 	s.mu.Unlock()
 	s.landed(id)
-	s.report(&typesv1.ModelState{ModelId: id, State: StateReady})
+	s.report(s.readyState(id))
 	s.publish(id, StateReady, "")
 	s.log().Info("mesh assignment ready", "model", id)
 }
@@ -632,7 +632,8 @@ func (s *Service) ModelStates() []*typesv1.ModelState {
 	if s.Eng != nil {
 		for _, m := range s.Eng.Models() {
 			loaded[m.Spec.ID] = true
-			out = append(out, &typesv1.ModelState{ModelId: m.Spec.ID, State: StateReady, Origin: s.Origin(m.Spec.ID)})
+			out = append(out, &typesv1.ModelState{ModelId: m.Spec.ID, State: StateReady, Origin: s.Origin(m.Spec.ID),
+				ImageInput: rt.TakesImages(m.Instance)})
 		}
 	}
 	if s.Mgr != nil {
@@ -643,6 +644,18 @@ func (s *Service) ModelStates() []*typesv1.ModelState {
 		}
 	}
 	return append(out, s.States()...)
+}
+
+// readyState is the report for a model that is loaded and serving,
+// with whether its instance takes image input: the coordinator sends a
+// request that carries an image only to a node that says so (proto
+// design note 2026-11-29).
+func (s *Service) readyState(id string) *typesv1.ModelState {
+	st := &typesv1.ModelState{ModelId: id, State: StateReady}
+	if s.Eng != nil {
+		st.ImageInput = s.Eng.TakesImages(id)
+	}
+	return st
 }
 
 // Origin is who owns a model as far as the coordinator is concerned: the

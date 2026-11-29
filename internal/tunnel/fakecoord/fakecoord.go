@@ -134,11 +134,12 @@ type bufDialer struct{ lis *bufconn.Listener }
 
 func (d bufDialer) Dial(_ context.Context, _ string) (*grpc.ClientConn, error) {
 	return grpc.NewClient("passthrough:///fakecoord",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return d.lis.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()), // in-memory transport
-	)
+		append(tunnel.DialOptions(),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return d.lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()), // in-memory transport
+		)...)
 }
 
 // ---- TunnelService ----

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -187,7 +188,7 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 	if err := sup.start(ctx); err != nil {
 		return nil, err
 	}
-	return &instance{
+	inst := &instance{
 		batchIsContext: (m.Decision || m.Embeddings) && slices.Contains(args, "--ubatch-size"),
 
 		spec:    m,
@@ -195,7 +196,46 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		sup:     sup,
 		baseURL: url,
 		client:  &http.Client{}, // no timeout: streams are long-lived; ctx governs
-	}, nil
+	}
+	inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
+	return inst, nil
+}
+
+// probeVision decides whether the instance that just started takes image
+// input. The projector was passed (--mmproj) or it was not; llama-server
+// says what it made of it in GET /props ("modalities": {"vision": true}).
+// Its word wins when it gives one: a projector the build could not use
+// must not be advertised to the mesh, which would then send images here.
+// A build whose /props predates the field is taken at the command line's
+// word.
+func probeVision(ctx context.Context, baseURL string, mmproj bool, log *slog.Logger) bool {
+	if !mmproj {
+		return false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, baseURL+"/props", nil)
+	if err != nil {
+		return true
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		log.Warn("llama-server /props not readable; taking --mmproj as image input", "err", err)
+		return true
+	}
+	defer resp.Body.Close()
+	var props struct {
+		Modalities *struct {
+			Vision bool `json:"vision"`
+		} `json:"modalities"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&props) != nil || props.Modalities == nil {
+		return true
+	}
+	if !props.Modalities.Vision {
+		log.Warn("llama-server was given a projector but reports no vision input; the model is served text only")
+	}
+	return props.Modalities.Vision
 }
 
 // serverArgs is llama-server's command line for a model.
@@ -375,7 +415,13 @@ type instance struct {
 	sup     *supervisor
 	baseURL string
 	client  *http.Client
+	// vision: the instance was started with its projector and takes
+	// image input (probeVision).
+	vision bool
 }
+
+// ImageInput implements rt.ImageInputter.
+func (i *instance) ImageInput() bool { return i.vision }
 
 func (i *instance) Complete(ctx context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
 	switch req.Kind {
@@ -392,9 +438,52 @@ func (i *instance) Complete(ctx context.Context, req rt.CompletionRequest) (rt.T
 
 // ---- OpenAI-compatible wire shapes (subset llama-server implements) ----
 
+// oaMessage is a chat message as llama-server takes it: content is a
+// string, or the OpenAI list of parts when the message carries an image.
+type oaMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type oaContentPart struct {
+	Type     string      `json:"type"`
+	Text     string      `json:"text,omitempty"`
+	ImageURL *oaImageURL `json:"image_url,omitempty"`
+}
+
+type oaImageURL struct {
+	URL string `json:"url"`
+}
+
+// oaMessages converts runtime messages. A text-only message is exactly
+// {role, content string}, as it always was; one with parts carries them
+// in order, each image as a data: URL built from its bytes (the mesh
+// carries images by value; llama-server takes them as data: URLs).
+func oaMessages(msgs []rt.Message) []oaMessage {
+	out := make([]oaMessage, len(msgs))
+	for n, m := range msgs {
+		if len(m.Parts) == 0 {
+			out[n] = oaMessage{Role: m.Role, Content: m.Content}
+			continue
+		}
+		parts := make([]oaContentPart, 0, len(m.Parts))
+		for _, p := range m.Parts {
+			if p.Image == nil {
+				parts = append(parts, oaContentPart{Type: "text", Text: p.Text})
+				continue
+			}
+			parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &oaImageURL{
+				URL: "data:" + p.Image.MIME + ";base64," + base64.StdEncoding.EncodeToString(p.Image.Data),
+			}})
+		}
+		out[n] = oaMessage{Role: m.Role, Content: parts}
+	}
+	return out
+}
+
 type oaChatRequest struct {
 	Model            string       `json:"model"`
-	Messages         []rt.Message `json:"messages,omitempty"`
+	Messages         []oaMessage  `json:"messages,omitempty"`
 	Prompt           string       `json:"prompt,omitempty"`
 	Stream           bool         `json:"stream"`
 	Seed             *uint64      `json:"seed,omitempty"`
@@ -427,6 +516,9 @@ type oaStreamChunk struct {
 }
 
 func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
+	if rt.HasImages(req.Messages) && !i.vision {
+		return nil, rt.ErrNoImageInput
+	}
 	body := oaChatRequest{
 		Model:     i.spec.ID,
 		Stream:    true,
@@ -453,7 +545,7 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		path = "/v1/completions"
 		body.Prompt = req.Prompt
 	} else {
-		body.Messages = req.Messages
+		body.Messages = oaMessages(req.Messages)
 	}
 
 	genCtx, cancel := context.WithCancel(ctx)

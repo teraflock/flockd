@@ -163,9 +163,55 @@ type ModelSupporter interface {
 	SupportsModel(ctx context.Context, m ModelSpec) error
 }
 
+// Message is one chat message. Content is its text. Parts is set only
+// for a message that carries an image (proto design note 2026-11-29): it
+// is then the whole content in order, and Content holds just the text.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string        `json:"role"`
+	Content string        `json:"content"`
+	Parts   []ContentPart `json:"-"`
+}
+
+// ContentPart is one piece of a message that carries an image: text, or
+// an image.
+type ContentPart struct {
+	Text  string
+	Image *Image // nil for a text part
+}
+
+// Image is an image by value: the file's bytes and its type
+// ("image/png", "image/jpeg").
+type Image struct {
+	Data []byte
+	MIME string
+}
+
+// HasImages reports whether any message carries an image.
+func HasImages(msgs []Message) bool {
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if p.Image != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ErrNoImageInput is returned for a request that carries an image when
+// the loaded instance cannot take one (no vision projector).
+var ErrNoImageInput = errors.New("runtime: the loaded model does not take image input")
+
+// ImageInputter is implemented by an Instance that can take images. An
+// instance that does not implement it takes none.
+type ImageInputter interface {
+	ImageInput() bool
+}
+
+// TakesImages reports whether inst takes image input.
+func TakesImages(inst Instance) bool {
+	ii, ok := inst.(ImageInputter)
+	return ok && ii.ImageInput()
 }
 
 // GenerationParams: seed is always set upstream so retries and canary

@@ -392,6 +392,18 @@ func notFound(id string) error {
 // acquire is lookup plus the in-flight increment, both under the read
 // lock, so an UnregisterIdle that observes inflight == 0 is guaranteed no
 // request has been routed to the entry (see ModelEntry.inflight).
+// TakesImages reports whether the loaded instance of model takes image
+// input ("" = the default model). False when it is not loaded.
+func (e *Engine) TakesImages(model string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if model == "" {
+		model = e.defaultID
+	}
+	m, ok := e.models[model]
+	return ok && rt.TakesImages(m.Instance)
+}
+
 func (e *Engine) acquire(model string) (*ModelEntry, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -475,6 +487,13 @@ func (e *Engine) Complete(ctx context.Context, req rt.CompletionRequest) (rt.Tok
 	if entry.Spec.Decision && req.Kind != rt.KindDecision {
 		entry.inflight.Add(-1)
 		return nil, DecisionModelError(entry.Spec.ID)
+	}
+	// An image for an instance that has no projector would be dropped by
+	// the runtime and answered from the text alone. Refused here, for
+	// the local API and the tunnel alike.
+	if rt.HasImages(req.Messages) && !rt.TakesImages(entry.Instance) {
+		entry.inflight.Add(-1)
+		return nil, rt.ErrNoImageInput
 	}
 	// From here the request is demand on the model: running or waiting.
 	load := entry.load

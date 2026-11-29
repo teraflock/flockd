@@ -49,6 +49,25 @@ func keepaliveOption() grpc.DialOption {
 	})
 }
 
+// MaxMessageBytes is the largest message the node accepts on the tunnel.
+// gRPC's default for a received message is 4 MiB; a dispatch may carry
+// images by value (4 x 10 MiB at the gateway's default limits), so the
+// limit matches the coordinator's (control-plane coordinator.
+// MaxMessageBytes; proto design note 2026-11-29). Only what the
+// coordinator signed is ever this large.
+const MaxMessageBytes = 64 << 20
+
+// DialOptions are the options every tunnel connection is dialled with,
+// whatever its transport: keepalive pings and the message size limit.
+// The in-memory test coordinator (fakecoord) uses them too, so its tests
+// run under the limit production runs under.
+func DialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		keepaliveOption(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxMessageBytes)),
+	}
+}
+
 // Dialer abstracts the transport so it can swap without touching the
 // session logic. Production transport is QUIC via quic-go (SPEC §6);
 // gRPC-over-HTTP/2 with mTLS is the current implementation and remains the
@@ -72,9 +91,7 @@ func (d *TLSDialer) Dial(_ context.Context, addr string) (*grpc.ClientConn, erro
 		cfg = &tls.Config{MinVersion: tls.VersionTLS13}
 	}
 	conn, err := grpc.NewClient(addr,
-		grpc.WithTransportCredentials(credentials.NewTLS(cfg)),
-		keepaliveOption(),
-	)
+		append(DialOptions(), grpc.WithTransportCredentials(credentials.NewTLS(cfg)))...)
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: dial %s: %w", addr, err)
 	}
@@ -86,9 +103,7 @@ type InsecureDialer struct{}
 
 func (InsecureDialer) Dial(_ context.Context, addr string) (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		keepaliveOption(),
-	)
+		append(DialOptions(), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: dial %s: %w", addr, err)
 	}

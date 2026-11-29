@@ -497,6 +497,11 @@ func (c *Client) applyConfig(cu *tunnelv1.ConfigUpdate) {
 	}
 }
 
+// RejectModelNotReady is the DispatchAck reason for a model this node
+// cannot serve the request on right now; the coordinator treats it as
+// routing information (control-plane coordinator/inflight.go).
+const RejectModelNotReady = "model-not-ready"
+
 func (*Client) reject(ss *sessionStream, id, reason string) {
 	_ = ss.send(&tunnelv1.NodeMessage{Msg: &tunnelv1.NodeMessage_DispatchAck{
 		DispatchAck: &tunnelv1.DispatchAck{RequestId: id, Accepted: false, RejectReason: reason},
@@ -509,6 +514,14 @@ func (c *Client) handleDispatch(ctx context.Context, ss *sessionStream, d *tunne
 	if err := VerifyDispatch(c.o.CoordinatorPubKey, d); err != nil {
 		c.o.Log.Error("rejecting dispatch with invalid signature", "request_id", id)
 		c.reject(ss, id, "bad-signature")
+		return
+	}
+	// The coordinator sends an image only where the node reported image
+	// input, so this is a race with an unload or a reload: the instance
+	// that reported it is gone. Declined as a model that is not ready,
+	// which is what it is, before anything is admitted.
+	if it, ok := c.o.Engine.(ImageTaker); ok && carriesImages(d) && !it.TakesImages(d.GetModelId()) {
+		c.reject(ss, id, RejectModelNotReady)
 		return
 	}
 	c.mu.Lock()
@@ -746,10 +759,44 @@ func toRuntimeRequest(d *tunnelv1.DispatchRequest) rt.CompletionRequest {
 	default:
 		req.Kind = rt.KindChat
 		for _, m := range d.GetMessages() {
-			req.Messages = append(req.Messages, rt.Message{Role: m.GetRole(), Content: m.GetContent()})
+			req.Messages = append(req.Messages, messageFromProto(m))
 		}
 	}
 	return req
+}
+
+// messageFromProto converts one wire message. A text-only message is its
+// content; one that carries an image keeps its parts in order (proto
+// design note 2026-11-29), and content stays the joined text.
+func messageFromProto(m *typesv1.ChatMessage) rt.Message {
+	out := rt.Message{Role: m.GetRole(), Content: m.GetContent()}
+	for _, p := range m.GetParts() {
+		if img := p.GetImage(); img != nil {
+			out.Parts = append(out.Parts, rt.ContentPart{Image: &rt.Image{Data: img.GetData(), MIME: img.GetMime()}})
+			continue
+		}
+		out.Parts = append(out.Parts, rt.ContentPart{Text: p.GetText()})
+	}
+	return out
+}
+
+// carriesImages reports whether a dispatch has an image part.
+func carriesImages(d *tunnelv1.DispatchRequest) bool {
+	for _, m := range d.GetMessages() {
+		for _, p := range m.GetParts() {
+			if p.GetImage() != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ImageTaker is implemented by an Engine that knows whether a loaded
+// model takes image input. One that does not implement it is sent
+// whatever arrives.
+type ImageTaker interface {
+	TakesImages(model string) bool
 }
 
 func paramsFromProto(p *typesv1.GenerationParams) rt.GenerationParams {
