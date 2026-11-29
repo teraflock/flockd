@@ -149,12 +149,29 @@ func sameAsPowerShellQuiet(ctx context.Context, m *taskManager) Status {
 	return st
 }
 
+// The live test registers this test binary, copied under fakeDaemonName,
+// as the task's program.
+const (
+	fakeDaemonName   = "fake-flockd.exe"
+	fakeDaemonMarker = "ran.txt"
+)
+
+func TestMain(m *testing.M) {
+	if self, err := os.Executable(); err == nil && strings.EqualFold(filepath.Base(self), fakeDaemonName) {
+		line := "started " + strings.Join(os.Args[1:], " ")
+		_ = os.WriteFile(filepath.Join(filepath.Dir(self), fakeDaemonMarker), []byte(line), 0o644)
+		time.Sleep(40 * time.Second)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 // Live smoke test against the real Task Scheduler (runs on the
 // windows-latest CI lane; set FLOCKD_SVC_LIVE=1 to run it elsewhere —
 // it registers and removes a task named flockd, so not on a box that
-// has the daemon installed). The "daemon" is a batch file that writes a
-// marker and exits 0, so the task can be started, seen and ended without
-// a flockd.exe.
+// has the daemon installed). The "daemon" is a stand-in that writes a
+// marker and stays up for a while, so the task can be started, seen and
+// ended without a flockd.exe.
 func TestTaskManagerLive(t *testing.T) {
 	if os.Getenv("FLOCKD_SVC_LIVE") == "" && os.Getenv("GITHUB_ACTIONS") == "" {
 		t.Skip("set FLOCKD_SVC_LIVE=1 to exercise schtasks for real")
@@ -178,18 +195,27 @@ func TestTaskManagerLive(t *testing.T) {
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			ps, _ := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-				`Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cmd|ping|conhost|schtasks|taskhost' } | ForEach-Object { "$($_.ProcessId) parent=$($_.ParentProcessId) $($_.Name) :: $($_.CommandLine)" }`).CombinedOutput()
+				`Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'fake-flockd|cmd|schtasks' } | ForEach-Object { "$($_.ProcessId) parent=$($_.ParentProcessId) $($_.Name) :: $($_.CommandLine)" }`).CombinedOutput()
 			t.Errorf("the folder is still in use 15s after the task was ended (%v); processes:\n%s", err, ps)
 		}
 	})
-	marker := filepath.Join(dir, "ran.txt")
-	bin := filepath.Join(dir, "fake-flockd.cmd")
-	// The task passes --log-file <path>; the fake daemon records that it
-	// ran and what it was given, then stays up long enough for Running to
-	// be seen and for Stop to end a task that is really running, and
-	// exits 0 (no RestartOnFailure retry).
-	script := "@echo started %* > \"" + marker + "\"\r\n@ping -n 40 127.0.0.1 > nul\r\n@exit /b 0\r\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	marker := filepath.Join(dir, fakeDaemonMarker)
+	bin := filepath.Join(dir, fakeDaemonName)
+	// The "daemon" is this test binary under another name (TestMain): one
+	// process, like flockd.exe, which records that it ran and what it was
+	// given (the task passes --log-file <path>) and then stays up, so
+	// Running can be seen and Stop ends a task that is really running. It
+	// must not start children: schtasks /End ends the task's own process
+	// only, and a batch file's ping.exe outlived it on the CI runner.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, body, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(dir, "flockd.log")

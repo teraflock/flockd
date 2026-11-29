@@ -46,10 +46,13 @@ import (
 // nothing to redirect otherwise, and `tera up` tails that same file when
 // the daemon fails to come up.
 //
-// Caveat: schtasks /End is a TerminateProcess of the task's process tree,
-// not a graceful shutdown; the daemon keeps no state that needs one, and
-// the llama-server child dies with the daemon via its job object
-// (internal/runtime/llamacpp/process_windows.go).
+// Caveat: schtasks /End is a TerminateProcess of the task's own process,
+// not a graceful shutdown and not its process tree (a child of the task's
+// process outlived /End on a Windows Server 2025 runner). The daemon keeps
+// no state that needs a graceful stop, and its llama-server child does
+// not depend on /End: it dies with the daemon through its job object
+// (internal/runtime/llamacpp/process_windows.go). /End also returns
+// before the process is gone.
 
 // taskName is the Task Scheduler task; plan 07 keeps the daemon's name.
 const taskName = "flockd"

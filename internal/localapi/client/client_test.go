@@ -281,8 +281,23 @@ func TestChatStreamDeltasAndUsage(t *testing.T) {
 	if res.Usage.CompletionTokens == 0 || res.Usage.TotalTokens == 0 {
 		t.Errorf("usage frame missing: %+v", res.Usage)
 	}
-	if res.TokensPerSec() <= 0 || res.Model != clienttest.Model || res.FinishReason == "" {
+	if res.Model != clienttest.Model || res.FinishReason == "" {
 		t.Errorf("result = %+v", res)
+	}
+	// The rate is tokens over elapsed time. The fake answers in-process,
+	// and on Windows the whole stream can finish inside one tick of the
+	// clock (Elapsed 0, as on the windows-latest runner), so the rate is
+	// checked with the time pinned rather than against the wall clock.
+	if res.Elapsed < 0 || (res.Elapsed > 0 && res.TokensPerSec() <= 0) {
+		t.Errorf("elapsed %s with rate %.1f tok/s", res.Elapsed, res.TokensPerSec())
+	}
+	res.Elapsed = 2 * time.Second
+	if got, want := res.TokensPerSec(), float64(res.Usage.CompletionTokens)/2; got != want {
+		t.Errorf("TokensPerSec = %v over 2s with %d tokens, want %v", got, res.Usage.CompletionTokens, want)
+	}
+	res.Elapsed = 0
+	if got := res.TokensPerSec(); got != 0 {
+		t.Errorf("TokensPerSec = %v with no elapsed time, want 0", got)
 	}
 }
 
