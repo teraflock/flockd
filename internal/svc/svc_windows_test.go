@@ -168,6 +168,15 @@ func TestTaskManagerLive(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	// schtasks /End returns before the processes it ended have let go of
+	// their files, and t.TempDir fails the test when it cannot delete the
+	// folder. Runs after the Uninstall cleanup below, before TempDir's.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(15 * time.Second)
+		for os.RemoveAll(dir) != nil && time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
 	marker := filepath.Join(dir, "ran.txt")
 	bin := filepath.Join(dir, "fake-flockd.cmd")
 	// The task passes --log-file <path>; the fake daemon records that it
