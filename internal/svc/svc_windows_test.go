@@ -176,6 +176,11 @@ func TestTaskManagerLive(t *testing.T) {
 		for os.RemoveAll(dir) != nil && time.Now().Before(deadline) {
 			time.Sleep(200 * time.Millisecond)
 		}
+		if err := os.RemoveAll(dir); err != nil {
+			ps, _ := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+				`Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cmd|ping|conhost|schtasks|taskhost' } | ForEach-Object { "$($_.ProcessId) parent=$($_.ParentProcessId) $($_.Name) :: $($_.CommandLine)" }`).CombinedOutput()
+			t.Errorf("the folder is still in use 15s after the task was ended (%v); processes:\n%s", err, ps)
+		}
 	})
 	marker := filepath.Join(dir, "ran.txt")
 	bin := filepath.Join(dir, "fake-flockd.cmd")
