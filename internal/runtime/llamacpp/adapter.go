@@ -172,7 +172,13 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		return nil, err
 	}
 	a.record(sel)
-	bin, buildID := sel.Path, sel.BuildID
+	return a.start(ctx, sel.Path, sel.BuildID, m, res)
+}
+
+// start is Load once the runtime build is chosen: it runs bin with the
+// model and returns the serving instance. Separate so the live vision
+// test can run the real sequence against a llama-server it was pointed at.
+func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec, res rt.ResourceBudget) (rt.Instance, error) {
 	if err := checkBuildSupports(buildID, m); err != nil {
 		return nil, err
 	}
