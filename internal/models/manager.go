@@ -112,6 +112,9 @@ type Manager struct {
 	// path, size and mtime), so a resumed multi-part download does not
 	// re-hash the shards it already finished.
 	verified map[string]bool
+	// extending marks a model whose files are being brought in line with
+	// the catalog (extend), so two loads do not fetch the same file.
+	extending map[string]bool
 }
 
 // transfer is a download in flight: its cancel, and done, closed once
@@ -204,6 +207,7 @@ func NewManager(dir string, maxDiskMB int64, log *slog.Logger) (*Manager, error)
 
 		reconcileRejected: map[string]bool{},
 		verified:          map[string]bool{},
+		extending:         map[string]bool{},
 	}
 	if raw, err := os.ReadFile(m.statePath()); err == nil {
 		if err := json.Unmarshal(raw, &m.state); err != nil {
@@ -364,6 +368,13 @@ func (m *Manager) EnsureArtifact(ctx context.Context, spec *typesv1.ModelSpec, o
 			if err := m.removeFilesLocked(e); err != nil {
 				m.Log.Warn("could not remove superseded artifact", "model", id, "err", err)
 			}
+		case m.filesExistLocked(e) && !entryMatches(e, set):
+			// The same model, pinned with a different set of files: the
+			// catalog gained (or lost, or re-pinned) the vision projector
+			// of a model this node already holds. Only what is missing is
+			// fetched; see extend.
+			m.mu.Unlock()
+			return m.extend(ctx, e, set, spec, origin)
 		case m.filesExistLocked(e):
 			// Trust-but-verify on startup use: cheap stat; full hash was
 			// done at download time. Serving re-verification happens in
@@ -457,6 +468,158 @@ func (m *Manager) EnsureArtifact(ctx context.Context, spec *typesv1.ModelSpec, o
 	m.mu.Unlock()
 	m.Activity.Record(activity.KindDownloaded, actor, id,
 		fmt.Sprintf("downloaded %s (%s)", id, humanBytes(size)), "")
+	return a, nil
+}
+
+// entryMatches reports whether a ready entry holds exactly the files the
+// catalog now pins for the model: the same layout, the same names, the
+// same hashes where both sides state a real one.
+func entryMatches(e *cacheEntry, set artifactSet) bool {
+	if !set.Multi {
+		return !e.multi()
+	}
+	have := e.files()
+	if !e.multi() || len(have) != len(set.Files) {
+		return false
+	}
+	for i, f := range set.Files {
+		h := have[i]
+		if h.Name != f.Name || (h == e.Mmproj) != f.Mmproj {
+			return false
+		}
+		if isRealSHA(h.SHA256) && isRealSHA(f.SHA256) && h.SHA256 != f.SHA256 {
+			return false
+		}
+	}
+	return true
+}
+
+// extend brings a model that is already on disk in line with a catalog
+// entry that pins the same weights (same sha256) and a different set of
+// files. The case it exists for: a vision-language model catalogued text
+// only, and held by nodes as one <id>.gguf, gains its projector
+// (ModelSpec.mmproj). A model with a projector lives in <Dir>/<id>/, so
+// without this the node would either keep the old entry and never fetch
+// the projector, or drop 28 GB of verified weights to fetch them again.
+//
+// It never makes things worse than they were:
+//
+//   - the missing files are fetched first, next to where the set will
+//     live, while the old entry stays intact and loadable;
+//   - only then are the files that carry over (matched by hash) moved
+//     into place, which is a rename, not a copy;
+//   - if the fetch fails, or a file cannot be moved (Windows refuses to
+//     rename the weights a running llama-server has mapped), the old
+//     artifact is returned as it was and the next load tries again. What
+//     was fetched is kept, so the retry is only the rename.
+func (m *Manager) extend(ctx context.Context, old *cacheEntry, set artifactSet, spec *typesv1.ModelSpec, origin string) (Artifact, error) {
+	id := set.ID
+	m.mu.Lock()
+	if m.extending[id] {
+		a := m.artifact(old)
+		m.mu.Unlock()
+		return a, nil // another load is already doing it; serve what is there
+	}
+	m.extending[id] = true
+	have := m.entryFiles(old)
+	asIs := m.artifact(old)
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.extending, id)
+		delete(m.progress, id)
+		m.mu.Unlock()
+	}()
+	keepOld := func(why string, err error) (Artifact, error) {
+		m.Log.Warn("model files not brought in line with the catalog; serving what is on disk", "model", id, "why", why, "err", err)
+		return asIs, nil
+	}
+
+	byHash := map[string]string{}
+	for _, f := range have {
+		if isRealSHA(f.SHA256) {
+			byHash[f.SHA256] = f.Path
+		}
+	}
+	type move struct{ from, to string }
+	var moves []move
+	var missing []artifactFile
+	carried := map[string]bool{}
+	var need int64
+	for _, f := range set.Files {
+		dest := filepath.Join(set.Dir, f.Name)
+		if from, ok := byHash[f.SHA256]; ok && isRealSHA(f.SHA256) {
+			carried[from] = true
+			if from != dest {
+				moves = append(moves, move{from, dest})
+			}
+			continue
+		}
+		missing = append(missing, f)
+		need += f.SizeBytes
+	}
+
+	if set.Multi {
+		if err := os.MkdirAll(set.Dir, 0o755); err != nil {
+			return keepOld("mkdir", err)
+		}
+	}
+	if len(missing) > 0 {
+		if err := m.evictForLocked(ctx, id, need, origin == OriginMesh); err != nil {
+			return keepOld("no room for the new files", err)
+		}
+		var done int64
+		for _, f := range missing {
+			dest := filepath.Join(set.Dir, f.Name)
+			if !m.haveVerified(dest, f) {
+				if err := m.download(ctx, id, f, dest, done, need); err != nil {
+					return keepOld("fetching "+f.Name, err)
+				}
+			}
+			done += f.SizeBytes
+		}
+	}
+	for n, mv := range moves {
+		if err := os.Rename(mv.from, mv.to); err != nil {
+			for _, back := range moves[:n] {
+				_ = os.Rename(back.to, back.from)
+			}
+			return keepOld("moving "+filepath.Base(mv.from)+" (in use?)", err)
+		}
+	}
+	// The moved files were verified when this entry was downloaded; a
+	// rename keeps their size and time, so they are not hashed again.
+	for _, mv := range moves {
+		m.rememberVerified(mv.to)
+	}
+	for _, f := range have {
+		if !carried[f.Path] {
+			_ = os.Remove(f.Path)
+		}
+	}
+	if old.multi() && !set.Multi {
+		_ = os.Remove(filepath.Join(m.Dir, id)) // the emptied directory
+	}
+
+	entry := set.entry(spec.GetSha256(), old.Origin)
+	entry.Pinned, entry.Placement = old.Pinned, old.Placement
+	entry.LastUsed, entry.State = time.Now(), StateReady
+	for _, f := range entry.files() {
+		f.State = StateReady
+	}
+	m.mu.Lock()
+	for _, f := range m.entryFiles(entry) {
+		if fi, err := os.Stat(f.Path); err == nil {
+			entry.SizeBytes += fi.Size()
+		}
+	}
+	m.state.Entries[id] = entry
+	m.saveLocked()
+	a := m.artifact(entry)
+	m.mu.Unlock()
+	m.Activity.Record(activity.KindDownloaded, actorFor(origin), id,
+		fmt.Sprintf("brought %s in line with the catalog (%d file(s) fetched, %s)", id, len(missing), humanBytes(need)), "")
+	m.Log.Info("model files brought in line with the catalog", "model", id, "fetched", len(missing), "moved", len(moves))
 	return a, nil
 }
 
