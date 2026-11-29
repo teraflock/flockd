@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"unsafe"
 
+	"github.com/teraflock/flockd/internal/quietexec"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -151,7 +151,7 @@ const videoControllerScript = `Get-CimInstance Win32_VideoController | Select-Ob
 // PowerShell 5.1 (powershell.exe) ships with every supported Windows, so
 // no COM binding is needed.
 func detectVideoControllers(ctx context.Context) ([]*typesv1.GpuInfo, error) {
-	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", videoControllerScript).Output()
+	out, err := quietexec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", videoControllerScript).Output()
 	if err != nil {
 		return nil, fmt.Errorf("hardware: Win32_VideoController: %w", err)
 	}

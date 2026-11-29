@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teraflock/flockd/internal/quietexec"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
 )
 
@@ -49,7 +50,7 @@ func NvidiaVRAMUsedMB(ctx context.Context) (int64, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, nvidiaSMITimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, nvidiaSMIArgs...).Output()
+	out, err := quietexec.CommandContext(ctx, path, nvidiaSMIArgs...).Output()
 	if err != nil {
 		return 0, fmt.Errorf("memory: nvidia-smi: %w", err)
 	}

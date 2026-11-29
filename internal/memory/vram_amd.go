@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/teraflock/flockd/internal/quietexec"
 )
 
 // AMD discrete GPUs (teraflock/flockd#16). Two sources, tried in order:
@@ -103,7 +105,7 @@ func rocmSMIVRAMUsedMB(ctx context.Context) (int64, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, rocmSMITimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, rocmSMIArgs...).Output()
+	out, err := quietexec.CommandContext(ctx, path, rocmSMIArgs...).Output()
 	if err != nil {
 		return 0, fmt.Errorf("memory: rocm-smi: %w", err)
 	}

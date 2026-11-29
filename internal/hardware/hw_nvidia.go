@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 
+	"github.com/teraflock/flockd/internal/quietexec"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
 )
 
@@ -42,7 +43,7 @@ func runNvidiaSMI(ctx context.Context, candidates ...string) (rows []nvidiaGPU, 
 			continue
 		}
 		return queryNvidiaSMI(func(fields string) ([]byte, error) {
-			return exec.CommandContext(ctx, path,
+			return quietexec.CommandContext(ctx, path,
 				"--query-gpu="+fields,
 				"--format=csv,noheader,nounits").Output()
 		}), true

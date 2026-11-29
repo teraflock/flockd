@@ -22,6 +22,7 @@ import (
 	"github.com/teraflock/flockd/internal/hardware"
 	"github.com/teraflock/flockd/internal/localapi/client"
 	"github.com/teraflock/flockd/internal/localapi/gen"
+	"github.com/teraflock/flockd/internal/quietexec"
 	"github.com/teraflock/flockd/internal/runtime/llamacpp"
 	"github.com/teraflock/flockd/internal/svc"
 )
@@ -289,7 +290,7 @@ func logLooksBroken(tail string) bool {
 
 func tailFlockdLogs(ctx context.Context, logPath string) string {
 	if runtime.GOOS == "linux" {
-		out, err := exec.CommandContext(ctx,
+		out, err := quietexec.CommandContext(ctx,
 			"journalctl", "--user", "-u", "flockd", "-n", "20", "--no-pager", "--output=cat",
 		).Output()
 		if err == nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/teraflock/flockd/internal/enroll"
 	"github.com/teraflock/flockd/internal/hardware"
 	"github.com/teraflock/flockd/internal/localapi/client"
+	"github.com/teraflock/flockd/internal/quietexec"
 	"github.com/teraflock/flockd/internal/runtime/llamacpp"
 	"github.com/teraflock/flockd/internal/svc"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
@@ -149,7 +150,7 @@ func sameFile(a, b string) bool {
 type execFlockd struct{}
 
 func (execFlockd) Version(ctx context.Context, path string) (string, error) {
-	out, err := exec.CommandContext(ctx, path, "-version").Output()
+	out, err := quietexec.CommandContext(ctx, path, "-version").Output()
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("no answer within %s", doctorFlockdTimeout)

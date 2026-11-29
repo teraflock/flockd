@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/teraflock/flockd/internal/quietexec"
 )
 
 // Windows service management (flockd#28) is a per-user Task Scheduler
@@ -185,7 +186,7 @@ func utf16LEBOM(s string) []byte {
 }
 
 func schtasks(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "schtasks", args...).CombinedOutput()
+	out, err := quietexec.CommandContext(ctx, "schtasks", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {
 		if msg == "" {
@@ -276,7 +277,7 @@ func (m *taskManager) Stop(ctx context.Context) error {
 const statusScript = `$t = Get-ScheduledTask -TaskName '` + taskName + `' -ErrorAction SilentlyContinue; if ($t) { $t.State.ToString() } else { 'NotInstalled' }`
 
 func (*taskManager) Status(ctx context.Context) (Status, error) {
-	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", statusScript).Output()
+	out, err := quietexec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", statusScript).Output()
 	if err != nil {
 		return StatusUnknown, fmt.Errorf("svc: Get-ScheduledTask: %w", err)
 	}
