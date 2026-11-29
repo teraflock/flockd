@@ -144,7 +144,7 @@ func TestChatFooter(t *testing.T) {
 	res := client.ChatResult{Model: "m", FinishReason: "length"}
 	res.Usage.CompletionTokens = 12
 	f := chatFooter(res)
-	if !strings.HasPrefix(f, "12 tok, ") || !strings.Contains(f, "· m") || !strings.Contains(f, "max_tokens") {
+	if !strings.HasPrefix(f, "12 tok, ") || !strings.Contains(f, "· m") || !strings.Contains(f, "cut off (max_tokens, or the model's context is full)") {
 		t.Fatalf("footer = %q", f)
 	}
 }

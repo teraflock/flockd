@@ -102,8 +102,13 @@ func (r *oaChatRequest) params() rt.GenerationParams {
 	if r.MaxCompletionTok > 0 {
 		p.MaxTokens = r.MaxCompletionTok
 	}
-	if p.MaxTokens <= 0 {
-		p.MaxTokens = 256
+	// No max_tokens means no limit, as every OpenAI-compatible server has
+	// it: the reply runs until the model stops or its context is full
+	// (the runtime then ends it with finish_reason "length"). 0 is how
+	// GenerationParams says "no limit". Until v0.9.7 this was 256, which
+	// a thinking model could spend entirely on its reasoning.
+	if p.MaxTokens < 0 {
+		p.MaxTokens = 0
 	}
 	if r.Temperature != nil {
 		p.Temperature = *r.Temperature

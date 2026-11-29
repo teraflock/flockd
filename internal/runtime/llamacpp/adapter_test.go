@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -288,5 +289,51 @@ func TestPostSurvivesAClosedKeepAliveConnection(t *testing.T) {
 	}
 	if hits != 21 {
 		t.Fatalf("server saw %d requests, want 21", hits)
+	}
+}
+
+// A request with no token cap must reach llama-server with no max_tokens
+// at all: that is what makes it generate until the model stops or the
+// context is full. A zero sent as a number would be a different request.
+func TestNoMaxTokensIsNotSent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		max  int
+		want any
+	}{
+		{"no cap", 0, nil},
+		{"capped", 16, float64(16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode: %v", err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			ts, err := testInstance(t, srv.URL).Complete(context.Background(), rt.CompletionRequest{
+				Kind:     rt.KindChat,
+				Messages: []rt.Message{{Role: "user", Content: "hi"}},
+				Params:   rt.GenerationParams{Seed: 7, MaxTokens: tc.max},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, finish, err := rt.Drain(ts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if finish != "length" {
+				t.Errorf("finish = %q, want the runtime's own (length)", finish)
+			}
+			if v, sent := got["max_tokens"]; tc.want == nil && sent {
+				t.Errorf("max_tokens sent as %v, want it left out", v)
+			} else if tc.want != nil && v != tc.want {
+				t.Errorf("max_tokens = %v, want %v", v, tc.want)
+			}
+		})
 	}
 }

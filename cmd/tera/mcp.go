@@ -95,7 +95,7 @@ type chatIn struct {
 	Prompt      string       `json:"prompt,omitempty" jsonschema:"a single user message (use this or messages)"`
 	Messages    []mcpMessage `json:"messages,omitempty" jsonschema:"full conversation in OpenAI chat format (use this or prompt)"`
 	System      string       `json:"system,omitempty" jsonschema:"system prompt, prepended to the conversation"`
-	MaxTokens   int          `json:"max_tokens,omitempty" jsonschema:"cap on completion tokens (0 = daemon default, 256)"`
+	MaxTokens   int          `json:"max_tokens,omitempty" jsonschema:"cap on completion tokens (0 = no cap: until the model stops or its context is full)"`
 	Temperature *float64     `json:"temperature,omitempty" jsonschema:"sampling temperature (omit for the daemon default)"`
 }
 

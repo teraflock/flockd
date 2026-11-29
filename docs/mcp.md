@@ -43,7 +43,7 @@ Resources:
 
 `chat` takes `prompt` (one user message) or `messages` (a full OpenAI-style
 conversation), plus optional `model` (default: the node's default model),
-`system`, `max_tokens` (daemon default 256) and `temperature`. It returns
+`system`, `max_tokens` (default: no cap) and `temperature`. It returns
 the answer as text and, as structured content, the model id, usage
 (`prompt_tokens`, `completion_tokens`, `total_tokens`), `tokens_per_sec`,
 `elapsed_ms`, and `reasoning` when the model produced chain-of-thought.

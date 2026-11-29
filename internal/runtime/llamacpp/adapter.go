@@ -488,13 +488,16 @@ func oaMessages(msgs []rt.Message) []oaMessage {
 }
 
 type oaChatRequest struct {
-	Model            string       `json:"model"`
-	Messages         []oaMessage  `json:"messages,omitempty"`
-	Prompt           string       `json:"prompt,omitempty"`
-	Stream           bool         `json:"stream"`
-	Seed             *uint64      `json:"seed,omitempty"`
-	Temperature      *float64     `json:"temperature,omitempty"`
-	TopP             *float64     `json:"top_p,omitempty"`
+	Model       string      `json:"model"`
+	Messages    []oaMessage `json:"messages,omitempty"`
+	Prompt      string      `json:"prompt,omitempty"`
+	Stream      bool        `json:"stream"`
+	Seed        *uint64     `json:"seed,omitempty"`
+	Temperature *float64    `json:"temperature,omitempty"`
+	TopP        *float64    `json:"top_p,omitempty"`
+	// Left out at 0 (no cap): llama-server then generates until the model
+	// stops or the slot's context is full, and reports "length" for the
+	// second. guard: TestNoMaxTokensIsNotSent.
 	MaxTokens        int          `json:"max_tokens,omitempty"`
 	Stop             []string     `json:"stop,omitempty"`
 	FrequencyPenalty *float64     `json:"frequency_penalty,omitempty"`

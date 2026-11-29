@@ -217,9 +217,11 @@ func TakesImages(inst Instance) bool {
 // GenerationParams: seed is always set upstream so retries and canary
 // comparisons are deterministic for greedy decoding (SPEC §6).
 type GenerationParams struct {
-	Seed             uint64
-	Temperature      float64
-	TopP             float64
+	Seed        uint64
+	Temperature float64
+	TopP        float64
+	// MaxTokens caps the completion; 0 is no cap, and the reply then
+	// runs until the model stops or its context is full.
 	MaxTokens        int
 	Stop             []string
 	FrequencyPenalty float64

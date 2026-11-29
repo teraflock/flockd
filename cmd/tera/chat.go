@@ -59,7 +59,7 @@ scriptable: echo "summarise this" | tera chat -m <id>.`,
 	}
 	c.Flags().StringVarP(&o.model, "model", "m", "", "model id (default: the daemon's default model)")
 	c.Flags().StringVar(&o.system, "system", "", "system prompt")
-	c.Flags().IntVar(&o.maxTokens, "max-tokens", 0, "cap the reply length (0 = daemon default)")
+	c.Flags().IntVar(&o.maxTokens, "max-tokens", 0, "cap the reply length in tokens (0 = no cap)")
 	c.Flags().Float64Var(&o.temperature, "temperature", -1, "sampling temperature (-1 = daemon default)")
 	c.Flags().BoolVar(&o.hideReasoning, "no-reasoning", false, "hide reasoning_content (chain-of-thought) instead of printing it dimmed")
 	return c
@@ -143,7 +143,8 @@ func chatFooter(res client.ChatResult) string {
 		f += " · " + res.Model
 	}
 	if res.FinishReason == "length" {
-		f += " · cut off at max_tokens"
+		// The cap, when one was set; otherwise the model's context.
+		f += " · cut off (max_tokens, or the model's context is full)"
 	}
 	return f
 }
