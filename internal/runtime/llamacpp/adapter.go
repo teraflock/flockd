@@ -478,8 +478,10 @@ func oaMessages(msgs []rt.Message) []oaMessage {
 				parts = append(parts, oaContentPart{Type: "text", Text: p.Text})
 				continue
 			}
+			// A transparent PNG is drawn onto white first (alpha.go).
+			data, mime := opaqueImage(p.Image)
 			parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &oaImageURL{
-				URL: "data:" + p.Image.MIME + ";base64," + base64.StdEncoding.EncodeToString(p.Image.Data),
+				URL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
 			}})
 		}
 		out[n] = oaMessage{Role: m.Role, Content: parts}
@@ -507,6 +509,32 @@ type oaChatRequest struct {
 	// with the token counts so far (see oaStreamChunk.Timings). A build
 	// that does not know the field ignores it.
 	TimingsPerToken bool `json:"timings_per_token,omitempty"`
+	// Arguments for the model's chat template (see templateKwargs).
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+}
+
+// templateKwargs is the chat-template arguments for a reasoning effort.
+// A template uses the ones it knows and ignores the rest:
+//
+//   - "none": enable_thinking=false turns reasoning off for templates
+//     with that switch (the Qwen family); reasoning_effort=low is the
+//     least a template that only takes a level offers (gpt-oss).
+//   - "low", "medium", "high": reasoning_effort, for templates that take
+//     a level; the others keep their default.
+//
+// The arguments, not llama-server's top-level reasoning_effort, because
+// both runtime builds in the catalog read them (b9892 ignores the
+// top-level field). Checked 2026-11-29 on llamacpp-b11382-3 and
+// llamacpp-b9892-6: qwen3-8b answered in 4 tokens with
+// enable_thinking=false where its default spent 600 reasoning.
+func templateKwargs(effort string) map[string]any {
+	switch effort {
+	case rt.ReasoningNone:
+		return map[string]any{"enable_thinking": false, "reasoning_effort": rt.ReasoningLow}
+	case rt.ReasoningLow, rt.ReasoningMedium, rt.ReasoningHigh:
+		return map[string]any{"reasoning_effort": effort}
+	}
+	return nil
 }
 
 type oaStreamOpt struct {
@@ -570,6 +598,7 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		body.Prompt = req.Prompt
 	} else {
 		body.Messages = oaMessages(req.Messages)
+		body.ChatTemplateKwargs = templateKwargs(req.Params.ReasoningEffort)
 	}
 
 	genCtx, cancel := context.WithCancel(ctx)

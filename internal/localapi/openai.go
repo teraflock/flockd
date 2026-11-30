@@ -90,6 +90,47 @@ type oaChatRequest struct {
 	StreamOptions    *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
+	// How much a reasoning model thinks, in the spellings clients use
+	// (see reasoningEffort).
+	ReasoningEffort *string `json:"reasoning_effort"`
+	Reasoning       *struct {
+		Effort *string `json:"effort"`
+	} `json:"reasoning"`
+	EnableThinking     *bool `json:"enable_thinking"`
+	ChatTemplateKwargs *struct {
+		EnableThinking *bool `json:"enable_thinking"`
+	} `json:"chat_template_kwargs"`
+}
+
+// reasoningEffort reads the request's reasoning setting, the same four
+// spellings the mesh gateway takes, first one present wins:
+//
+//	reasoning_effort: "none" | "minimal" | "low" | "medium" | "high"
+//	reasoning: {"effort": ...}
+//	chat_template_kwargs: {"enable_thinking": false}
+//	enable_thinking: false
+//
+// enable_thinking true is the model's default (""). ok is false for an
+// effort that is none of the values above.
+func (r *oaChatRequest) reasoningEffort() (effort string, ok bool) {
+	switch {
+	case r.ReasoningEffort != nil:
+		return rt.NormalizeReasoningEffort(*r.ReasoningEffort)
+	case r.Reasoning != nil && r.Reasoning.Effort != nil:
+		return rt.NormalizeReasoningEffort(*r.Reasoning.Effort)
+	case r.ChatTemplateKwargs != nil && r.ChatTemplateKwargs.EnableThinking != nil:
+		return thinkingEffort(*r.ChatTemplateKwargs.EnableThinking), true
+	case r.EnableThinking != nil:
+		return thinkingEffort(*r.EnableThinking), true
+	}
+	return "", true
+}
+
+func thinkingEffort(enabled bool) string {
+	if enabled {
+		return ""
+	}
+	return rt.ReasoningNone
 }
 
 func (r *oaChatRequest) params() rt.GenerationParams {
@@ -210,12 +251,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", code, msg)
 		return
 	}
+	effort, ok := req.reasoningEffort()
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_reasoning_effort",
+			`reasoning_effort must be "none", "minimal", "low", "medium" or "high"`)
+		return
+	}
 	creq := rt.CompletionRequest{
 		ID:     newRequestID(),
 		Model:  s.resolveModel(r.Context(), req.Model),
 		Kind:   rt.KindChat,
 		Params: req.params(),
 	}
+	creq.Params.ReasoningEffort = effort
 	for _, m := range req.Messages {
 		creq.Messages = append(creq.Messages, rt.Message{Role: m.Role, Content: m.Content, Parts: m.parts})
 	}

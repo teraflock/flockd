@@ -1,9 +1,13 @@
 package llamacpp
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
 	"io"
 	"log/slog"
 	"net/http"
@@ -410,5 +414,94 @@ data: [DONE]
 	}
 	if final == nil || final.PromptTokens != 31 || final.CompletionTokens != 3 {
 		t.Errorf("final usage = %+v", final)
+	}
+}
+
+// Reasoning effort reaches llama-server as chat-template arguments (both
+// catalogued runtime builds read those; only the newer reads a top-level
+// reasoning_effort). No effort sends none, and a raw completion, which
+// has no template, never does.
+func TestReasoningEffortIsSentAsTemplateArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kind   rt.Kind
+		effort string
+		want   map[string]any
+	}{
+		{"default", rt.KindChat, "", nil},
+		{"none", rt.KindChat, rt.ReasoningNone, map[string]any{"enable_thinking": false, "reasoning_effort": "low"}},
+		{"low", rt.KindChat, rt.ReasoningLow, map[string]any{"reasoning_effort": "low"}},
+		{"high", rt.KindChat, rt.ReasoningHigh, map[string]any{"reasoning_effort": "high"}},
+		{"unknown value", rt.KindChat, "maximum", nil},
+		{"completion", rt.KindCompletion, rt.ReasoningNone, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode: %v", err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"text\":\"ok\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			ts, err := testInstance(t, srv.URL).Complete(context.Background(), rt.CompletionRequest{
+				Kind:     tc.kind,
+				Prompt:   "hi",
+				Messages: []rt.Message{{Role: "user", Content: "hi"}},
+				Params:   rt.GenerationParams{Seed: 7, ReasoningEffort: tc.effort},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := rt.Drain(ts); err != nil {
+				t.Fatal(err)
+			}
+			kw, sent := got["chat_template_kwargs"]
+			if tc.want == nil {
+				if sent {
+					t.Fatalf("chat_template_kwargs sent as %v, want none", kw)
+				}
+				return
+			}
+			have, _ := kw.(map[string]any)
+			if len(have) != len(tc.want) {
+				t.Fatalf("chat_template_kwargs = %v, want %v", kw, tc.want)
+			}
+			for k, v := range tc.want {
+				if have[k] != v {
+					t.Errorf("chat_template_kwargs[%q] = %v, want %v", k, have[k], v)
+				}
+			}
+		})
+	}
+}
+
+// An image part with transparency goes to the runtime flattened.
+func TestTransparentImagePartsAreFlattenedOnTheWayToTheRuntime(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	src.SetNRGBA(0, 0, color.NRGBA{A: 255})
+	raw := encodePNG(t, src)
+	msgs := oaMessages([]rt.Message{{Role: "user", Parts: []rt.ContentPart{
+		{Text: "what is this?"},
+		{Image: &rt.Image{Data: raw, MIME: "image/png"}},
+	}}})
+	parts, ok := msgs[0].Content.([]oaContentPart)
+	if !ok || len(parts) != 2 || parts[1].ImageURL == nil {
+		t.Fatalf("content = %#v", msgs[0].Content)
+	}
+	b64, found := strings.CutPrefix(parts[1].ImageURL.URL, "data:image/png;base64,")
+	if !found {
+		t.Fatalf("url = %.40s", parts[1].ImageURL.URL)
+	}
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(data, raw) {
+		t.Fatal("the transparent PNG was sent as it came")
+	}
+	if got := rgbAt(decodePNG(t, data), 1, 1); got != [4]uint8{255, 255, 255, 255} {
+		t.Errorf("transparent pixel reached the runtime as %v, want white", got)
 	}
 }

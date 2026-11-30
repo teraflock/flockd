@@ -823,7 +823,16 @@ func paramsFromProto(p *typesv1.GenerationParams) rt.GenerationParams {
 		Stop:             p.GetStop(),
 		FrequencyPenalty: p.GetFrequencyPenalty(),
 		PresencePenalty:  p.GetPresencePenalty(),
+		ReasoningEffort:  reasoningEffortFromProto(p.GetReasoningEffort()),
 	}
+}
+
+// reasoningEffortFromProto is the dispatch's reasoning effort. The gateway
+// normalizes it, so anything unknown here is from a newer control plane:
+// it is served at the model's default, not refused.
+func reasoningEffortFromProto(s string) string {
+	effort, _ := rt.NormalizeReasoningEffort(s)
+	return effort
 }
 
 func finishToProto(s string) typesv1.FinishReason {

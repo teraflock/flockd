@@ -226,6 +226,10 @@ type GenerationParams struct {
 	Stop             []string
 	FrequencyPenalty float64
 	PresencePenalty  float64
+	// ReasoningEffort asks a reasoning model for less thinking, or none:
+	// "" (the model's default), "none", "low", "medium", "high" (see
+	// reasoning.go). Chat only; a model with no reasoning ignores it.
+	ReasoningEffort string
 }
 
 type CompletionRequest struct {
