@@ -160,7 +160,7 @@ func TestSpeechReturnsTheAudioFile(t *testing.T) {
 // The default format is mp3 when the model produces it, and the resolved
 // request is what the runtime gets.
 func TestSpeechDefaults(t *testing.T) {
-	mp3 := &scripted{chunks: func(ctx context.Context, ch chan<- rt.Chunk) {
+	mp3 := &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
 		ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("ID3 fake mp3"), MIME: "audio/mpeg"}}
 		ch <- rt.Chunk{Done: true, Usage: &rt.Usage{InputCharacters: 6}}
 	}}
@@ -333,7 +333,7 @@ func waitTrue(t *testing.T, what string, cond func() bool) {
 // A client that goes away cancels the request at the runtime, for a
 // stream of audio and for an image that is still being generated.
 func TestMediaClientDisconnectStopsTheRuntime(t *testing.T) {
-	endless := &scripted{chunks: func(ctx context.Context, ch chan<- rt.Chunk) {
+	endless := &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
 		ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("some audio"), MIME: "audio/wav"}}
 	}}
 	srv := newMediaServer(t, &rt.MockRuntime{ImageDelay: time.Minute}, nil, map[string]rt.Instance{"speech-endless": endless})

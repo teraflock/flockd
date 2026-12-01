@@ -492,15 +492,15 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	// planned a 262k-token cache the estimate put at 10 GB and the process
 	// took 27 GB for.
 	arch := ""
-	if spec.Media() {
-		// Not a GGUF, and nothing below applies: see the media branch.
-	} else if meta, err := gguf.ReadMeta(path); err == nil {
+	// A speech or image model's file is not a GGUF and none of this
+	// applies to it: see the media branch below.
+	if meta, err := readGGUF(spec, path); err == nil {
 		arch = meta.Architecture
 		in.KVBytesPerToken = meta.KVBytesPerToken()
 		if in.Window <= 0 && meta.ContextLength > 0 {
 			in.Window = meta.ContextLength
 		}
-	} else {
+	} else if !spec.Media() {
 		s.log().Debug("gguf header not read; using the size heuristic", "model", id, "err", err)
 	}
 	if spec.Decision {
@@ -532,7 +532,7 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	if inst, ok := s.loadedInstance(id); ok {
 		return inst, nil // raced with another loader while downloading
 	}
-	if err := s.admitKind(ctx, id, minEstimate, asDefault, !spec.Media()); err != nil {
+	if err := s.admit(ctx, id, minEstimate, asDefault, !spec.Media()); err != nil {
 		s.log().Warn("model not loaded: over memory budget", "model", id, "estimate_mb", minEstimate, "err", err)
 		return nil, err
 	}
@@ -612,6 +612,18 @@ func (s *Service) CheckRuntime(ctx context.Context, m models.CatalogModel) error
 		return nil
 	}
 	return sup.SupportsModel(ctx, runtimeSpec(m, models.Artifact{}))
+}
+
+// errNotGGUF is readGGUF's answer for a media model.
+var errNotGGUF = errors.New("modelops: not a GGUF model")
+
+// readGGUF reads the header of a llama.cpp model's file. A media model
+// has no such header to read.
+func readGGUF(spec rt.ModelSpec, path string) (gguf.Meta, error) {
+	if spec.Media() {
+		return gguf.Meta{}, errNotGGUF
+	}
+	return gguf.ReadMeta(path)
 }
 
 // mediaSlots is how many requests a speech or image model runs at once.

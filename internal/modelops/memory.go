@@ -201,16 +201,13 @@ func (s *Service) vramSampler() *memory.VRAMSampler {
 // asDefault marks a load of the operator's chosen default (LoadDefault).
 // Then the engine's current default is not protected: it is a stand-in or
 // the default being replaced, and it makes room like any other idle model.
-func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefault bool) error {
-	return s.admitKind(ctx, id, estimateMB, asDefault, true)
-}
-
-// admitKind is admit for a model that may (a chat model) or may not (a
-// speech or image model) become the node's default. The escape hatch
+//
+// canBeDefault says whether the model could become the node's default (a
+// chat model) or never can (a speech or image model). The escape hatch
 // below, which loads the default over budget rather than leave the node
-// with nothing to serve, is for a model that can be the default; a media
-// model never is, so for it the budget is simply the budget.
-func (s *Service) admitKind(ctx context.Context, id string, estimateMB int64, asDefault, canBeDefault bool) error {
+// with nothing to serve, is for a model that can be the default; for one
+// that cannot, the budget is simply the budget.
+func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefault, canBeDefault bool) error {
 	budget := s.MemoryBudgetMB()
 	if budget <= 0 {
 		return nil // no budget known: nothing to enforce
