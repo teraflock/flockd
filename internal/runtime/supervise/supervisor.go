@@ -125,7 +125,7 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		return err
 	}
 	if err := s.waitHealthy(ctx, s.startTimeout); err != nil {
-		s.Stop(context.Background())
+		s.abandon()
 		return fmt.Errorf("%s: %s never became healthy: %w", s.prefix, s.name, err)
 	}
 	s.mu.Lock()
@@ -379,6 +379,27 @@ func (s *Supervisor) Stop(ctx context.Context) {
 	}
 	killTimer.Stop()
 	_ = guard.Close()
+}
+
+// abandon stops a child that never became healthy. It is serving
+// nothing, so there is nothing to drain: kill it at once and wait for it
+// to exit, instead of Stop's grace period. On Windows without a console
+// Stop has no signal to send and would wait the whole grace before
+// killing, which made every failed start cost five seconds.
+func (s *Supervisor) abandon() {
+	s.mu.Lock()
+	cmd, exited := s.cmd, s.exited
+	s.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		if exited != nil {
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+	s.Stop(context.Background())
 }
 
 // EphemeralPort asks the kernel for a free loopback port. Inherently a small
