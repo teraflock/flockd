@@ -335,3 +335,6 @@ func (w *tokenWindow) rate(now time.Time, window time.Duration) float64 {
 
 // RuntimeBuildID implements BuildIdentified.
 func (*mockInstance) RuntimeBuildID() string { return MockRuntimeBuildID }
+
+// RuntimeFamily implements FamilyIdentified.
+func (*mockInstance) RuntimeFamily() string { return FamilyMock }

@@ -22,7 +22,7 @@ import (
 
 // MockSpeechSpec is the mock's speech model.
 func MockSpeechSpec() ModelSpec {
-	return ModelSpec{ID: "mock-speech", Runtime: "mock", Speech: &SpeechModel{
+	return ModelSpec{ID: "mock-speech", Runtime: FamilyMock, Speech: &SpeechModel{
 		Voices:     []string{"af_heart", "af_bella", "am_adam"},
 		Formats:    []string{"wav", "pcm"},
 		SampleRate: 24000,
@@ -31,7 +31,7 @@ func MockSpeechSpec() ModelSpec {
 
 // MockImageSpec is the mock's image model.
 func MockImageSpec() ModelSpec {
-	return ModelSpec{ID: "mock-image", Runtime: "mock", Image: &ImageModel{
+	return ModelSpec{ID: "mock-image", Runtime: FamilyMock, Image: &ImageModel{
 		Sizes:       []string{"256x256", "512x512", "1024x1024"},
 		DefaultSize: "512x512",
 		Steps:       4,

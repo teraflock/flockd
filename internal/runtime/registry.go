@@ -88,6 +88,10 @@ func (g *Registry) SupportsModel(ctx context.Context, m ModelSpec) error {
 	return nil
 }
 
+// FamilyMock is the family the in-process mock runtime reports: it is
+// not llama.cpp and must never be advertised as if it were.
+const FamilyMock = "mock"
+
 // FamilyIdentified is implemented by an Instance that knows which runtime
 // family serves it. One that does not is a llama.cpp instance (or the
 // mock), as every instance was before there was more than one family.

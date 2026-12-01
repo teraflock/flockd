@@ -37,6 +37,7 @@ import (
 	"github.com/teraflock/flockd/internal/models"
 	rt "github.com/teraflock/flockd/internal/runtime"
 	"github.com/teraflock/flockd/internal/runtime/llamacpp"
+	"github.com/teraflock/flockd/internal/runtime/media"
 	"github.com/teraflock/flockd/internal/telemetry"
 	"github.com/teraflock/flockd/internal/tunnel"
 	"github.com/teraflock/flockd/internal/tunnel/fakecoord"
@@ -275,6 +276,9 @@ func run() error {
 	// prepareRuntime resolves the llama-server build ahead of the tunnel
 	// (nil for the mock runtime).
 	var prepareRuntime func(context.Context) (string, error)
+	// families are the runtime families enabled beyond llama.cpp
+	// (runtime.families), by name; empty for the mock runtime.
+	var families map[string]*media.Adapter
 	if cfg.Runtime.Kind == "llamacpp" {
 		// Resolve the runtime signing key pin up front so a bad
 		// runtime.artifact_signing_key refuses boot with a clear message
@@ -305,10 +309,21 @@ func run() error {
 		}
 		runtimeAccel = adapter.SelectedAccel
 		prepareRuntime = adapter.Prepare
+		// One registry over every family the node runs: a model is loaded
+		// by the adapter of its family, and one of a family that is not
+		// here is refused before anything is downloaded for it.
+		if families, err = mediaAdapters(cfg, hw, signingKey, log); err != nil {
+			return err
+		}
+		registry := rt.NewRegistry()
+		registry.Register(rt.FamilyLlamaCpp, adapter)
+		for name, fam := range families {
+			registry.Register(name, fam)
+		}
 		ops = &modelops.Service{
 			Mgr:           mgr,
 			Eng:           eng,
-			Loader:        adapter,
+			Loader:        registry,
 			Budget:        budget,
 			Log:           log,
 			ManifestPath:  cfg.Models.ManifestPath,
@@ -356,11 +371,14 @@ func run() error {
 		if id, err := prepareRuntime(pctx); err != nil {
 			log.Warn("runtime not resolved yet; the first model load retries", "err", err)
 		} else {
-			hw.RuntimeBuildId = id
+			setRuntimeBuild(hw, rt.FamilyLlamaCpp, id)
 			log.Info("runtime build identified", "runtime_build_id", id)
 		}
 		pcancel()
 	}
+	// The other families the node can run go into the capability profile
+	// too (CapabilityProfile.runtimes), from their manifests alone.
+	advertiseFamilies(ctx, hw, families, 30*time.Second, log)
 
 	// The default model is not on the boot path (flockd#48): the API and
 	// the tunnel come up now and the model is fetched and loaded behind
@@ -803,6 +821,7 @@ func loadDefaultModel(ctx context.Context, cfg config.Config, hw *typesv1.Capabi
 	switch cfg.Runtime.Kind {
 	case "mock":
 		mock := rt.NewMockRuntime(cfg.Runtime.MockTokensPerSec)
+		mock.ImageDelay = cfg.Runtime.MockImageDelay
 		// The mock is a fake in-memory model — Models.Default names a real
 		// GGUF in the hosted catalog and is only meaningful on the llamacpp
 		// path. Use a dedicated fixture id here so README/smoke examples
@@ -828,6 +847,18 @@ func loadDefaultModel(ctx context.Context, cfg config.Config, hw *typesv1.Capabi
 			return err
 		}
 		eng.Register(dspec, dinst)
+		// And one fixture per media kind, so /v1/audio/speech and
+		// /v1/images/generations answer in standalone demos: a tone whose
+		// length follows the text, and an image of the requested size
+		// after runtime.mock_image_delay. One request at a time each, as
+		// a real media model is loaded.
+		for _, mspec := range []rt.ModelSpec{rt.MockSpeechSpec(), rt.MockImageSpec()} {
+			minst, err := mock.Load(ctx, mspec, budget)
+			if err != nil {
+				return err
+			}
+			eng.RegisterSlots(mspec, minst, 1)
+		}
 		return nil
 
 	case "llamacpp":
@@ -856,13 +887,18 @@ func loadDefaultModel(ctx context.Context, cfg config.Config, hw *typesv1.Capabi
 // capability profile. The coordinator uses it to pick fingerprint challenges
 // whose expected outputs were generated on this exact build; without it the
 // node cannot be fingerprint-verified at all (SPEC §2.2).
+//
+// An instance of another runtime family reports that family's build into
+// CapabilityProfile.runtimes and leaves runtime_build_id alone: it stays
+// the llama.cpp build (setRuntimeBuild).
 func reportRuntimeBuild(hw *typesv1.CapabilityProfile, inst rt.Instance, log *slog.Logger) {
 	b, ok := inst.(rt.BuildIdentified)
 	if !ok {
 		return
 	}
-	hw.RuntimeBuildId = b.RuntimeBuildID()
-	log.Info("runtime build identified", "runtime_build_id", hw.RuntimeBuildId)
+	family, id := rt.FamilyOf(inst), b.RuntimeBuildID()
+	setRuntimeBuild(hw, family, id)
+	log.Info("runtime build identified", "runtime", family, "runtime_build_id", id)
 }
 
 // startTunnel runs the session client in the background. nodeID must be the
@@ -935,7 +971,7 @@ func startTunnel(ctx context.Context, cfg config.Config, dialer tunnel.Dialer, a
 			return &tunnelv1.Hello{
 				NodeId:        nodeID,
 				DaemonVersion: version,
-				Capability:    hw,
+				Capability:    capabilitySnapshot(hw),
 				Models:        modelStates(),
 				Budget:        protoBudget(),
 			}

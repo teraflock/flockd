@@ -406,8 +406,14 @@ func TestRegistryAsksTheFamily(t *testing.T) {
 	}
 }
 
+// bareInstance is an instance from before there were families.
+type bareInstance struct{ Instance }
+
 func TestFamilyOfAnInstance(t *testing.T) {
-	if got := FamilyOf(&mockInstance{}); got != FamilyLlamaCpp {
+	if got := FamilyOf(bareInstance{}); got != FamilyLlamaCpp {
 		t.Errorf("an instance that names no family: %q, want llamacpp", got)
+	}
+	if got := FamilyOf(&mockInstance{}); got != FamilyMock {
+		t.Errorf("the mock: %q, want %q: it must never pass for llama.cpp", got, FamilyMock)
 	}
 }

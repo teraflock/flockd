@@ -102,6 +102,65 @@ type Runtime struct {
 	// signing is refused on the next start and re-fetched from stable;
 	// false is for self-hosted catalogs that have not adopted signing.
 	RequireSignature bool `koanf:"require_signature"`
+	// MockImageDelay is how long the mock runtime takes to "generate" an
+	// image (kind=mock; tests, --standalone demos): long enough to watch
+	// the progress, short enough for a demo.
+	MockImageDelay time.Duration `koanf:"mock_image_delay"`
+	// Families enables runtime families beyond llama.cpp, by name: the
+	// runtimes that serve speech and image models (proto design note
+	// 2026-11-30-media-output). A family listed here, even with an empty
+	// table, is one this node offers to run; one that is not listed is
+	// never fetched, started or advertised. See docs/config.md.
+	Families map[string]RuntimeFamily `koanf:"families"`
+}
+
+// RuntimeFamily configures one runtime family beyond llama.cpp
+// ([runtime.families.<name>]).
+type RuntimeFamily struct {
+	// BinaryPath, when set, uses an existing server binary of the family
+	// instead of downloading one: for development, as llama_server_path
+	// is for llama.cpp.
+	BinaryPath string `koanf:"binary_path"`
+	// ArtifactManifestURL points at the family's manifest of pinned
+	// builds. Empty = derived from runtime.artifact_manifest_url (see
+	// FamilyManifestURL).
+	ArtifactManifestURL string `koanf:"artifact_manifest_url"`
+}
+
+// llamaManifestSuffix is how the hosted llama.cpp manifest URL ends; a
+// family's manifest is published beside it, under the family's name.
+const llamaManifestSuffix = "/llamacpp/manifest.json"
+
+// FamilyManifestURL is where the pinned builds of a family are listed:
+// the family's own artifact_manifest_url, else the llama.cpp manifest's
+// URL with the family in place of "llamacpp"
+// (.../runtimes/<family>/manifest.json). "" when neither gives one: the
+// family then needs a binary_path.
+func (r Runtime) FamilyManifestURL(family string) string {
+	if u := r.Families[family].ArtifactManifestURL; u != "" {
+		return u
+	}
+	if base, ok := strings.CutSuffix(r.ArtifactManifestURL, llamaManifestSuffix); ok {
+		return base + "/" + family + "/manifest.json"
+	}
+	return ""
+}
+
+// validFamilyName holds a family name to what can be a directory, a URL
+// path segment and a TOML key without quoting.
+func validFamilyName(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for i, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case (c == '-' || c == '_') && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ArtifactSigningKeyPEM resolves Runtime.ArtifactSigningKey to PEM bytes:
@@ -573,6 +632,17 @@ func (c Config) Validate() error {
 	case "llamacpp", "mock":
 	default:
 		return fmt.Errorf("config: invalid runtime.kind %q (want llamacpp|mock)", c.Runtime.Kind)
+	}
+	for name := range c.Runtime.Families {
+		switch {
+		case name == "llamacpp" || name == "mock":
+			return fmt.Errorf("config: runtime.families.%s: %s is not a family to enable here (llama.cpp is configured by runtime.llama_server_path and runtime.artifact_manifest_url)", name, name)
+		case !validFamilyName(name):
+			return fmt.Errorf("config: runtime.families: invalid family name %q (lowercase letters, digits, - and _)", name)
+		}
+	}
+	if c.Runtime.MockImageDelay < 0 {
+		return fmt.Errorf("config: runtime.mock_image_delay must be >= 0")
 	}
 	if c.Budget.MaxVRAMPercent < 1 || c.Budget.MaxVRAMPercent > 100 {
 		return fmt.Errorf("config: budget.max_vram_percent must be 1-100, got %d", c.Budget.MaxVRAMPercent)

@@ -416,3 +416,89 @@ func TestLoadReportsKeysShadowedByLimits(t *testing.T) {
 		t.Fatalf("shadowed = %+v, want %+v", cfg.Shadowed, want)
 	}
 }
+
+// Runtime families beyond llama.cpp are enabled per family: a table under
+// [runtime.families], empty or with a local binary or its own manifest.
+func TestRuntimeFamilies(t *testing.T) {
+	if got := Default().Runtime.Families; len(got) != 0 {
+		t.Fatalf("no family is enabled by default, got %v", got)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	body := `
+data_dir = "` + filepath.ToSlash(dir) + `"
+
+[runtime]
+mock_image_delay = "250ms"
+
+[runtime.families.kokoro]
+
+[runtime.families.sdcpp]
+binary_path = "/opt/sd/sd-server"
+
+[runtime.families.other]
+artifact_manifest_url = "https://builds.example.test/other/manifest.json"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLOCKD_RUNTIME__FAMILIES__FROMENV__BINARY_PATH", "/opt/env/server")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fams := cfg.Runtime.Families
+	if len(fams) != 4 {
+		t.Fatalf("families = %+v, want kokoro (an empty table enables it), sdcpp, other and fromenv", fams)
+	}
+	if _, ok := fams["kokoro"]; !ok {
+		t.Error("an empty [runtime.families.kokoro] table did not enable the family")
+	}
+	if fams["sdcpp"].BinaryPath != "/opt/sd/sd-server" || fams["fromenv"].BinaryPath != "/opt/env/server" {
+		t.Errorf("binary paths: %+v", fams)
+	}
+	if cfg.Runtime.MockImageDelay != 250*time.Millisecond {
+		t.Errorf("mock_image_delay = %s", cfg.Runtime.MockImageDelay)
+	}
+
+	// The manifest of a family is published beside llama.cpp's unless
+	// the family names its own.
+	for name, want := range map[string]string{
+		"kokoro": "https://teraflock-downloads.s3.amazonaws.com/runtimes/kokoro/manifest.json",
+		"sdcpp":  "https://teraflock-downloads.s3.amazonaws.com/runtimes/sdcpp/manifest.json",
+		"other":  "https://builds.example.test/other/manifest.json",
+	} {
+		if got := cfg.Runtime.FamilyManifestURL(name); got != want {
+			t.Errorf("manifest URL of %s = %q, want %q", name, got, want)
+		}
+	}
+	// A self-hosted llama.cpp manifest with another layout gives nothing
+	// to derive from.
+	custom := cfg.Runtime
+	custom.ArtifactManifestURL = "https://internal.example.test/llama-builds.json"
+	if got := custom.FamilyManifestURL("kokoro"); got != "" {
+		t.Errorf("derived %q from a manifest URL of another shape", got)
+	}
+	if got := custom.FamilyManifestURL("other"); got != "https://builds.example.test/other/manifest.json" {
+		t.Errorf("a family's own manifest URL = %q", got)
+	}
+}
+
+func TestRuntimeFamilyNamesAreValidated(t *testing.T) {
+	for _, name := range []string{"llamacpp", "mock", "Kokoro", "sd cpp", "../x", "-x", ""} {
+		cfg := Default()
+		cfg.Runtime.Families = map[string]RuntimeFamily{name: {}}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "runtime.families") {
+			t.Errorf("family %q: err = %v", name, err)
+		}
+	}
+	cfg := Default()
+	cfg.Runtime.Families = map[string]RuntimeFamily{"kokoro": {}, "sd-cpp_2": {}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("valid names refused: %v", err)
+	}
+	cfg.Runtime.MockImageDelay = -time.Second
+	if err := cfg.Validate(); err == nil {
+		t.Error("a negative mock_image_delay validated")
+	}
+}
