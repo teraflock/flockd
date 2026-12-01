@@ -7,6 +7,7 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -65,7 +66,15 @@ type Supervisor struct {
 	cmd     *exec.Cmd
 	guard   *childGuard // ties every child's lifetime to ours (Windows job object)
 	stopped bool
-	done    chan struct{} // closed when the run loop exits
+	// supervised: the run loop owns cmd.Wait. Until then (a child that
+	// never became healthy) Stop reaps the child itself.
+	supervised bool
+	done       chan struct{} // closed when the run loop exits
+	// halt is closed by Stop: it ends the loop's backoff sleep and its
+	// wait for a restarted child, which would otherwise poll a child Stop
+	// has just killed until the start timeout.
+	halt     chan struct{}
+	haltOnce sync.Once
 }
 
 // New builds a supervisor; nothing runs until Start.
@@ -95,6 +104,7 @@ func New(o Options) *Supervisor {
 		backoffMin:   time.Second,
 		backoffMax:   30 * time.Second,
 		done:         make(chan struct{}),
+		halt:         make(chan struct{}),
 	}
 	s.healthyFn = o.Health
 	if s.healthyFn == nil {
@@ -113,6 +123,9 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		s.Stop(context.Background())
 		return fmt.Errorf("%s: %s never became healthy: %w", s.prefix, s.name, err)
 	}
+	s.mu.Lock()
+	s.supervised = true
+	s.mu.Unlock()
 	go s.superviseLoop()
 	return nil
 }
@@ -181,7 +194,11 @@ func (s *Supervisor) superviseLoop() {
 		if time.Since(started) > time.Minute {
 			backoff = s.backoffMin // healthy for a while: reset backoff
 		}
-		time.Sleep(backoff)
+		select {
+		case <-time.After(backoff):
+		case <-s.halt:
+			return
+		}
 		backoff = min(backoff*2, s.backoffMax)
 
 		if err := s.spawn(); err != nil {
@@ -189,7 +206,7 @@ func (s *Supervisor) superviseLoop() {
 			return
 		}
 		s.restarts.Add(1)
-		if err := s.waitHealthy(context.Background(), s.startTimeout); err != nil {
+		if err := s.waitHealthy(context.Background(), s.startTimeout); err != nil && !errors.Is(err, errStopped) {
 			s.log.Error("restarted "+s.name+" unhealthy", "err", err)
 		}
 	}
@@ -207,6 +224,8 @@ func (s *Supervisor) waitHealthy(ctx context.Context, timeout time.Duration) err
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.halt:
+			return errStopped
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -228,6 +247,9 @@ func (s *Supervisor) CheckHealth(ctx context.Context) error {
 	}
 	return nil
 }
+
+// errStopped ends a health wait that Stop interrupted.
+var errStopped = errors.New("supervisor stopped")
 
 // PID returns the live child's pid, 0 when none.
 func (s *Supervisor) PID() int {
@@ -265,15 +287,28 @@ func (s *Supervisor) Kill() {
 func (s *Supervisor) Stop(ctx context.Context) {
 	s.mu.Lock()
 	s.stopped = true
-	cmd, guard := s.cmd, s.guard
+	cmd, guard, supervised := s.cmd, s.guard, s.supervised
 	s.mu.Unlock()
+	s.haltOnce.Do(func() { close(s.halt) })
 	if cmd == nil || cmd.Process == nil {
 		return
+	}
+	exited := s.done
+	if !supervised {
+		// No run loop to reap the child (it never became healthy): wait
+		// for it here, or a child that is already dead costs the whole
+		// grace period.
+		reaped := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(reaped)
+		}()
+		exited = reaped
 	}
 	_ = terminate(cmd)
 	killTimer := time.AfterFunc(5*time.Second, func() { _ = cmd.Process.Kill() })
 	select {
-	case <-s.done:
+	case <-exited:
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 	case <-time.After(6 * time.Second):
