@@ -24,7 +24,9 @@ type oaError struct {
 	Error struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
-		Code    string `json:"code,omitempty"`
+		// Param names the request field at fault, where one is.
+		Param string `json:"param,omitempty"`
+		Code  string `json:"code,omitempty"`
 	} `json:"error"`
 }
 
@@ -220,7 +222,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 		// this list alone (proto design note 2026-11-30-media-output).
 		Kind        string   `json:"kind"`
 		Voices      []string `json:"voices,omitempty"`       // speech
-		Formats     []string `json:"formats,omitempty"`      // speech
+		Formats     []string `json:"formats,omitempty"`      // speech, image
 		Sizes       []string `json:"sizes,omitempty"`        // image
 		DefaultSize string   `json:"default_size,omitempty"` // image
 	}
@@ -239,7 +241,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 			row.Voices, row.Formats = sp.Voices, sp.Formats
 		}
 		if im := m.Spec.Image; im != nil {
-			row.Sizes, row.DefaultSize = im.Sizes, im.DefaultSize
+			row.Sizes, row.DefaultSize, row.Formats = im.Sizes, im.DefaultSize, im.Formats
 		}
 		out.Data = append(out.Data, row)
 	}

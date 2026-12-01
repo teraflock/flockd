@@ -275,12 +275,15 @@ login_url = "https://teraflock.ai/claim"   # the invite page; unused since `tera
 
 ## Runtime families
 
-llama.cpp serves chat, embedding and decision models. Speech and image
-models (`POST /v1/audio/speech`, `POST /v1/images/generations`) run under
-other runtimes, each of them a **runtime family**: a server binary the
-daemon fetches, starts with the model, supervises and talks to over
-loopback, exactly as it does llama-server. A catalog model names its
-family (`runtime:`; none means `llamacpp`).
+llama.cpp serves chat, embedding and decision models. Image models
+(`POST /v1/images/generations`) run under another runtime, and so may any
+model whose catalog entry says so: each such runtime is a **runtime
+family**, a server binary the daemon fetches, starts with the model,
+supervises and talks to over loopback, exactly as it does llama-server. A
+catalog model names its family (`runtime:`; none means `llamacpp`). What a
+model is served for is its `kind`, which is independent of its family: a
+speech model (`POST /v1/audio/speech`) that names no runtime is served by
+llama.cpp itself.
 
 No family beyond llama.cpp is enabled by default. A node offers one by
 listing it:
@@ -294,8 +297,8 @@ listing it:
 
 # Development: run a binary you built instead of fetching one, as
 # llama_server_path does for llama.cpp.
-[runtime.families.kokoro]
-binary_path = "/opt/kokoros/target/release/koko"
+# [runtime.families.sdcpp]
+# binary_path = "/opt/stable-diffusion.cpp/build/bin/sd-server"
 
 # A family's builds can be published elsewhere.
 # [runtime.families.sdcpp]
@@ -308,7 +311,13 @@ The same keys as environment variables:
 | family | serves | runtime | state |
 |---|---|---|---|
 | `sdcpp` | image generation | stable-diffusion.cpp's `sd-server` | written from a hands-on spike on the server; tested against a fake that speaks its API |
-| `kokoro` | text to speech | Kokoros' `koko openai` | **provisional**: its command line and endpoints are not verified yet, and the daemon warns when it is enabled |
+
+There is no separate speech family. Speech models are expected to run
+under llama.cpp (upstream `llama-server` answers `POST /v1/audio/speech`):
+the daemon's llama.cpp adapter has that path, **provisionally**. Until the
+minimum llama.cpp build that serves speech is known and set in the daemon,
+a speech model is declined on every published build and can only be tried
+with your own binary (`runtime.llama_server_path`).
 
 What enabling a family does:
 
@@ -320,16 +329,15 @@ What enabling a family does:
 - The runtime itself is downloaded, verified and unpacked into
   `<data_dir>/runtimes/<family>/<build id>/` the first time a model of
   the family is loaded.
-- A model of the family lives in `<data_dir>/models/<id>/` under its
-  upstream file names: the main file and its further files by role (the
-  voices of a speech model; the VAE and text encoders of an image model),
-  each verified against its own sha256. A file two models share is kept
-  once.
-- Memory admission charges such a model the loaded footprint its catalog
-  entry declares (`min_vram_mb` on a discrete GPU, the larger of
-  `min_ram_mb` and `min_vram_mb` elsewhere). It has no context or slots
-  to plan and serves one request at a time; `max_concurrent`,
-  `max_context` and the like do not apply to it.
+- A speech or image model, whichever family serves it, lives in
+  `<data_dir>/models/<id>/` under its upstream file names: the main file
+  and its further files by role (the VAE and text encoders of an image
+  model), each verified against its own sha256. A file two models share
+  is kept once.
+- Memory admission charges a speech or image model the loaded footprint
+  its catalog entry declares (the larger of `min_ram_mb` and
+  `min_vram_mb`, as the mesh budgets it), whichever family serves it. It has no context or slots to plan and serves one request at a
+  time; `max_concurrent`, `max_context` and the like do not apply to it.
 - `sdcpp` reads the weights on its first request, so a load ends with one
   small warm-up generation; "loaded" means the model is in memory.
 

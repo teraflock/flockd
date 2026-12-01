@@ -67,6 +67,10 @@ func mediaHarness(t *testing.T) (*Service, *engine.Engine, *recordingRuntime) {
 		"    min_ram_mb: 9000\n    min_vram_mb: 8000\n" +
 		"    image: {sizes: [\"512x512\", \"1024x1024\"], default_size: \"1024x1024\", steps: 4, guidance: 1.0, formats: [png, jpeg]}\n" +
 		"    files:\n      - {role: vae, " + file("ae.safetensors") + "}\n      - {role: clip_l, " + file("clip_l.safetensors") + "}\n" +
+		"  - id: llama-voice\n    kind: speech\n" + artifact("kokoro-82m-Q8_0.gguf") +
+		"    min_ram_mb: 700\n    min_vram_mb: 650\n" +
+		"    speech: {voices: [af_heart], formats: [wav, pcm], sample_rate: 24000}\n" +
+		"    mmproj: {" + file("kokoro-voices.gguf") + "}\n" +
 		"  - id: elsewhere\n    kind: image\n    runtime: nowhere\n" + artifact("elsewhere.safetensors") +
 		"    image: {sizes: [\"512x512\"], default_size: \"512x512\", steps: 4, formats: [png]}\n" +
 		"  - id: future\n    kind: video\n" + artifact("future.bin") +
@@ -84,7 +88,7 @@ func mediaHarness(t *testing.T) (*Service, *engine.Engine, *recordingRuntime) {
 	}
 	fake := &recordingRuntime{MockRuntime: rt.NewMockRuntime(0)}
 	reg := rt.NewRegistry()
-	reg.Register(rt.FamilyLlamaCpp, rt.NewMockRuntime(0))
+	reg.Register(rt.FamilyLlamaCpp, &recordingRuntime{MockRuntime: rt.NewMockRuntime(0)})
 	reg.Register("fake", fake)
 	eng := engine.New(nil, nil, nil)
 	return &Service{
@@ -126,8 +130,8 @@ func TestMediaModelLoadsWithItsFamilyAndDeclaredFootprint(t *testing.T) {
 		t.Errorf("budget handed to the family: slots %d, context %d; want 1 and none", res.Slots, res.ContextTokens)
 	}
 
-	// 600: the larger of min_ram_mb and min_vram_mb, on a node that is
-	// not a discrete-GPU one. The 21-byte file plays no part.
+	// 600: the larger of min_ram_mb and min_vram_mb. The 21-byte file
+	// plays no part.
 	if m := svc.Memory(); m.Models["voice"] != 600 || m.UsedMB != 600 {
 		t.Errorf("memory = %+v, want the declared 600 MB", m)
 	}
@@ -145,15 +149,16 @@ func TestMediaModelLoadsWithItsFamilyAndDeclaredFootprint(t *testing.T) {
 	}
 }
 
-// On a discrete GPU the budget is VRAM, so the declared VRAM is charged.
+// The charge is the larger of the two declared figures on every kind of
+// machine, a discrete GPU included: it is what placement budgets.
 func TestMediaFootprintOnADiscreteGPU(t *testing.T) {
 	svc, _, _ := mediaHarness(t)
 	svc.Hardware = &typesv1.CapabilityProfile{RamTotalMb: 64000, Gpus: []*typesv1.GpuInfo{{Vendor: "nvidia", VramMb: 24000}}}
 	if err := svc.Load(context.Background(), "flux"); err != nil {
 		t.Fatal(err)
 	}
-	if got := svc.Memory().Models["flux"]; got != 8000 {
-		t.Errorf("charged %d MB, want the declared 8000 MB of VRAM", got)
+	if got := svc.Memory().Models["flux"]; got != 9000 {
+		t.Errorf("charged %d MB, want 9000: the larger of min_ram_mb 9000 and min_vram_mb 8000", got)
 	}
 }
 
@@ -234,5 +239,42 @@ func TestUnservableMediaModelsAreRefusedBeforeDownload(t *testing.T) {
 		if svc.Mgr.Has(id) {
 			t.Errorf("%s was downloaded", id)
 		}
+	}
+}
+
+// Which adapter loads a model is its runtime family; what it is served
+// for, and how it is admitted, is its kind. A speech model that names no
+// runtime is loaded by llama.cpp's adapter, as a speech model: with what
+// it offers, its second file, the declared footprint, one request at a
+// time and no context plan.
+func TestSpeechModelUnderLlamaCpp(t *testing.T) {
+	svc, eng, fake := mediaHarness(t)
+	svc.SetMemoryBudgetMB(20000)
+	if err := svc.Load(context.Background(), "llama-voice"); err != nil {
+		t.Fatal(err)
+	}
+	fam, _ := svc.Loader.(*rt.Registry).Family(rt.FamilyLlamaCpp)
+	llama := fam.(*recordingRuntime)
+	if llama.loads() != 1 || fake.loads() != 0 {
+		t.Fatalf("llama.cpp loaded %d models, the media family %d; want the speech model under llama.cpp", llama.loads(), fake.loads())
+	}
+	spec, res := llama.specs[0], llama.res[0]
+	if spec.Speech == nil || spec.Runtime != "" || spec.RuntimeFamily() != rt.FamilyLlamaCpp || spec.ServedKind() != rt.ServedSpeech {
+		t.Errorf("spec handed to llama.cpp: runtime %q, kind %s, speech %+v", spec.Runtime, spec.ServedKind(), spec.Speech)
+	}
+	if filepath.Base(spec.Path) != "kokoro-82m-Q8_0.gguf" || filepath.Base(spec.MmprojPath) != "kokoro-voices.gguf" || filepath.Dir(spec.Path) != filepath.Dir(spec.MmprojPath) {
+		t.Errorf("files: main %s, second %s", spec.Path, spec.MmprojPath)
+	}
+	if res.Slots != 1 || res.ContextTokens != 0 {
+		t.Errorf("budget: slots %d, context %d; a speech model has neither a plan nor a context", res.Slots, res.ContextTokens)
+	}
+	if got := svc.Memory().Models["llama-voice"]; got != 700 {
+		t.Errorf("charged %d MB, want the declared 700 (the family does not change how a speech model is admitted)", got)
+	}
+	if l := svc.Layouts()["llama-voice"]; l.Slots != 1 || l.Stale {
+		t.Errorf("layout %+v", l)
+	}
+	if eng.DefaultModel() != "" {
+		t.Errorf("a speech model became the default: %q", eng.DefaultModel())
 	}
 }

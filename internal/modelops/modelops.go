@@ -524,7 +524,7 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	// rest), which is what a diffusion model on one GPU does anyway.
 	if spec.Media() {
 		base = memory.PlanInput{}
-		minEstimate = memory.MediaFootprintMB(int64(pspec.GetMinRamMb()), int64(pspec.GetMinVramMb()), fileBytes, s.Hardware)
+		minEstimate = memory.MediaFootprintMB(int64(pspec.GetMinRamMb()), int64(pspec.GetMinVramMb()), fileBytes)
 	}
 
 	s.admitMu.Lock()

@@ -187,23 +187,16 @@ func kvPerToken(fileBytes, known int64) float64 {
 const mediaFallbackFactor = 1.2
 
 // MediaFootprintMB is what a speech or image model is charged against the
-// memory budget: the loaded footprint its catalog entry declares
-// (min_ram_mb / min_vram_mb, measured), on the side of the machine the
-// budget counts. Nothing is derived from the file's metadata, a context
-// length or a slot count: such a model has no KV cache and its file need
-// not be a GGUF (proto design note 2026-11-30-media-output).
+// memory budget: the loaded footprint its catalog entry declares, the
+// larger of min_ram_mb and min_vram_mb, which is the figure placement
+// budgets too (proto design note 2026-11-30-media-output). Nothing is
+// derived from the file's metadata, a context length or a slot count:
+// such a model has no KV cache and its file need not be a GGUF.
 //
-// On a discrete GPU the budget is VRAM, so the declared VRAM is the
-// charge; elsewhere (unified memory, CPU only) everything the model needs
-// comes out of system memory, and the larger of the two figures is the
-// safe one. A model that declares neither (an operator's own entry) is
-// charged its files and a margin, so admission is never blind.
-func MediaFootprintMB(minRAMMB, minVRAMMB, fileBytes int64, hw *typesv1.CapabilityProfile) int64 {
-	declared := max(minRAMMB, minVRAMMB)
-	if Discrete(hw) && minVRAMMB > 0 {
-		declared = minVRAMMB
-	}
-	if declared > 0 {
+// A model that declares neither (an operator's own entry) is charged its
+// files and a margin, so admission is never blind.
+func MediaFootprintMB(minRAMMB, minVRAMMB, fileBytes int64) int64 {
+	if declared := max(minRAMMB, minVRAMMB); declared > 0 {
 		return declared
 	}
 	return max(int64(float64(fileBytes)*mediaFallbackFactor/MiB), 1)

@@ -92,7 +92,7 @@ IMG=$(curl -sf -X POST "http://127.0.0.1:$PORT/v1/images/generations" \
   -d '{"model":"mock-image","prompt":"a lighthouse at dusk","size":"256x256","seed":7}')
 echo "$IMG" | grep -q '"b64_json":"iVBORw0KGgo' || fail "/v1/images/generations did not return a PNG: ${IMG:0:200}"
 echo "$IMG" | grep -q '"seed":7' || fail "/v1/images/generations seed: ${IMG:0:200}"
-echo "$IMG" | grep -q '"usage":{"images":1,"megapixels":0.07}' || fail "/v1/images/generations usage: ${IMG: -80}"
+echo "$IMG" | grep -q '"usage":{"images":1,"megapixels":0.065536}' || fail "/v1/images/generations usage: ${IMG: -80}"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{"model":"mock-image","messages":[{"role":"user","content":"hi"}]}')

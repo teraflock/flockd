@@ -423,7 +423,10 @@ type Error struct {
 		// Code Machine-readable code where one exists (`model_not_found`).
 		Code    *string `json:"code,omitempty"`
 		Message string  `json:"message"`
-		Type    string  `json:"type"`
+
+		// Param The request field at fault, where there is one.
+		Param *string `json:"param,omitempty"`
+		Type  string  `json:"type"`
 	} `json:"error"`
 }
 

@@ -151,25 +151,29 @@ image = client.images.generate(model="mock-image", prompt="a lighthouse at dusk"
 
 `GET /v1/models` says what each model is for (`kind`) and what a request
 may ask of it: a speech model's `voices` and `formats`, an image model's
-`sizes` and `default_size`. The contract is the mesh gateway's, validation
+`sizes`, `default_size` and `formats`. The contract is the mesh gateway's, validation
 and error codes included:
 
 | | `POST /v1/audio/speech` | `POST /v1/images/generations` |
 |---|---|---|
 | required | `model`, `input` (1 to 4096 characters), `voice` | `model`, `prompt` (1 to 4000 characters) |
-| optional | `response_format` (default `mp3` if the model produces it, else `wav`), `speed` (0.25 to 4.0) | `size` (default the model's), `seed`, `negative_prompt`, `output_format` (`png`, `jpeg`), `n` (only 1), `response_format` (only `b64_json`) |
+| optional | `response_format` (default `mp3` if the model produces it, else `wav`), `speed` (0.25 to 4.0) | `size` (default the model's), `seed` (1 to 2^53-1; omitted or 0, one is picked), `negative_prompt` (at most 4000 characters), `output_format` (`png`, `jpeg`), `n` (only 1), `response_format` (only `b64_json`) |
 | answer | the audio file, written as it is produced | `{"created", "data":[{"b64_json"}], "seed", "usage":{"images","megapixels"}}` |
 | 400 codes | `input_too_long`, `invalid_voice`, `unsupported_format`, `invalid_speed` | `prompt_too_long`, `unsupported_size`, `unsupported_n`, `unsupported_response_format`, `unsupported_format` |
 
 Both answer `404 model_not_found` for a model of another kind (the message
 names the endpoint that serves it; the chat endpoints answer the same way
 for a speech or image model) and `422 invalid_input` when the runtime
-itself refuses the input. An image's steps and guidance are the model's
+itself refuses the input. `usage.megapixels` is exact (1024x1024 is
+1.048576). The audio's `Content-Type` is that of the format asked for,
+and a failure after the first bytes closes the connection mid-transfer. An image's steps and guidance are the model's
 and cannot be set. Closing the connection cancels the generation.
 
-Real speech and image models do not run under llama.cpp. Each needs its
-own **runtime family**, enabled per node in the config; see
-[Runtime families](docs/config.md#runtime-families).
+Real image models do not run under llama.cpp: they need their own
+**runtime family** (stable-diffusion.cpp's server), enabled per node in
+the config; see [Runtime families](docs/config.md#runtime-families).
+Speech models are expected to run under llama.cpp itself; that path is in
+the daemon but still provisional.
 
 To serve a **real model**,
 point the daemon at a llama-server binary and a model catalog:

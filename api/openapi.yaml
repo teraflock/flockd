@@ -453,7 +453,7 @@ paths:
         - `input_modalities`: `["text"]`, or `["text","image"]` for a chat
           model loaded with its vision projector;
         - a speech model: `voices` and `formats`;
-        - an image model: `sizes` and `default_size`.
+        - an image model: `sizes`, `default_size` and `formats`.
       responses:
         "200":
           description: OpenAI `list` object of loaded models.
@@ -713,21 +713,23 @@ paths:
       responses:
         "200":
           description: >-
-            The audio file, streamed. `Content-Type` is the format's
-            (`audio/wav`, `audio/pcm`, `audio/mpeg`, `audio/ogg`,
+            The audio file, streamed. `Content-Type` is that of the format
+            asked for (`audio/wav`, `audio/pcm`, `audio/mpeg`, `audio/ogg`,
             `audio/flac`); `X-Flock-Request-Id` names the request and
-            `X-Flock-Node` the node. A failure after the first bytes ends
-            the response without completing it.
+            `X-Flock-Node` the node. A failure after the first bytes
+            closes the connection mid-transfer: a response that ends
+            cleanly is a complete file.
           content:
             audio/*:
               schema: { type: string, format: binary }
         "400":
           description: >-
             Invalid request. `error.code`: `input_too_long` (more than
-            4096 code points), `invalid_voice` (the message lists the
-            model's voices), `unsupported_format` (the message lists its
-            formats), `invalid_speed`; no code for a missing `model` or
-            `input` or a body that is not JSON.
+            4096 code points), `invalid_voice` (missing or unknown; the
+            message lists the model's voices), `unsupported_format` (the
+            message lists its formats), `invalid_speed`; no code for a
+            missing `model` or `input` (`error.param` names it) or a body
+            that is not JSON. `error.param` names the field at fault.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -797,15 +799,17 @@ paths:
                 created: 1796083200
                 data: [{ b64_json: "iVBORw0KGgo..." }]
                 seed: 7
-                usage: { images: 1, megapixels: 1.05 }
+                usage: { images: 1, megapixels: 1.048576 }
         "400":
           description: >-
-            Invalid request. `error.code`: `prompt_too_long` (more than
-            4000 code points), `unsupported_size` (the message lists the
-            model's sizes), `unsupported_n` (anything but 1),
-            `unsupported_response_format` (`url`: nothing on the mesh
-            hosts files), `unsupported_format` (`output_format`); no code
-            for a missing `model` or `prompt` or a body that is not JSON.
+            Invalid request. `error.code`: `prompt_too_long` (`prompt` or
+            `negative_prompt` over 4000 code points), `unsupported_size`
+            (the message lists the model's sizes), `unsupported_n`
+            (anything but 1), `unsupported_response_format` (`url`:
+            nothing on the mesh hosts files), `unsupported_format`
+            (`output_format`); no code for a missing `model` or `prompt`
+            (`error.param` names it), a `seed` that is not a non-negative
+            integer, or a body that is not JSON.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -896,6 +900,9 @@ components:
             code:
               type: string
               description: Machine-readable code where one exists (`model_not_found`).
+            param:
+              type: string
+              description: The request field at fault, where there is one.
 
     Ok:
       type: object
@@ -2151,8 +2158,8 @@ components:
           enum: [wav, pcm, mp3, opus, flac]
           description: >-
             One of the formats the model produces. Default: `mp3` when the
-            model produces it, else `wav`. `pcm` is 16-bit little-endian
-            mono at the model's sample rate.
+            model produces it, else `wav`, else the first it lists. `pcm`
+            is 16-bit little-endian mono at the model's sample rate.
         speed:
           type: number
           format: double
@@ -2188,11 +2195,12 @@ components:
           format: int64
           minimum: 0
           description: >-
-            Extension: the generation seed. Omitted (or 0), one is picked;
-            either way the response says which was used.
+            Extension: the generation seed, 1 to 2^53 - 1. Omitted (or 0),
+            one is picked in that range; either way the response says
+            which was used.
         negative_prompt:
           type: string
-          description: Extension.
+          description: Extension. At most 4000 Unicode code points.
         output_format:
           type: string
           enum: [png, jpeg]
@@ -2227,4 +2235,4 @@ components:
             megapixels:
               type: number
               format: double
-              description: width × height / 1e6, to two decimals.
+              description: Exactly width × height / 1e6 (1024x1024 is 1.048576).

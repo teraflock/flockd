@@ -99,7 +99,7 @@ func newMediaServer(t *testing.T, mock *rt.MockRuntime, gov *governor.Governor, 
 
 type apiError struct {
 	Error struct {
-		Message, Type, Code string
+		Message, Type, Param, Code string
 	}
 }
 
@@ -160,8 +160,10 @@ func TestSpeechReturnsTheAudioFile(t *testing.T) {
 // The default format is mp3 when the model produces it, and the resolved
 // request is what the runtime gets.
 func TestSpeechDefaults(t *testing.T) {
+	// The runtime calls its answer something else; the response's type is
+	// the format that was asked for.
 	mp3 := &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
-		ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("ID3 fake mp3"), MIME: "audio/mpeg"}}
+		ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("ID3 fake mp3"), MIME: "application/octet-stream"}}
 		ch <- rt.Chunk{Done: true, Usage: &rt.Usage{InputCharacters: 6}}
 	}}
 	srv := newMediaServer(t, rt.NewMockRuntime(0), nil, map[string]rt.Instance{"speech-mp3": mp3})
@@ -191,35 +193,40 @@ func TestSpeechValidation(t *testing.T) {
 	srv := newMediaServer(t, rt.NewMockRuntime(0), nil, nil)
 	long := strings.Repeat("é", 4097) // 4097 code points, 8194 bytes
 	for name, tc := range map[string]struct {
-		body         string
-		status       int
-		code, inside string
+		body                string
+		status              int
+		code, param, inside string
 	}{
-		"not json":            {`{"model":`, 400, "", "invalid JSON"},
-		"no model":            {`{"input":"Hello.","voice":"af_heart"}`, 400, "", "model is required"},
-		"unknown model":       {`{"model":"nope","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "/v1/audio/speech"},
-		"a chat model":        {`{"model":"mock-8b-instruct","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", `"mock-8b-instruct" is a chat model: use POST /v1/chat/completions`},
-		"an image model":      {`{"model":"mock-image","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "use POST /v1/images/generations"},
-		"a decision model":    {`{"model":"laya","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "use POST /v1/systemone"},
-		"no input":            {`{"model":"mock-speech","voice":"af_heart"}`, 400, "", "input is required"},
-		"empty input":         {`{"model":"mock-speech","input":"","voice":"af_heart"}`, 400, "", "input is required"},
-		"input too long":      {`{"model":"mock-speech","input":"` + long + `","voice":"af_heart"}`, 400, "input_too_long", "4097"},
-		"no voice":            {`{"model":"mock-speech","input":"Hello."}`, 400, "invalid_voice", "af_heart, af_bella, am_adam"},
-		"unknown voice":       {`{"model":"mock-speech","input":"Hello.","voice":"alloy"}`, 400, "invalid_voice", "af_heart, af_bella, am_adam"},
-		"format not produced": {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","response_format":"mp3"}`, 400, "unsupported_format", "wav, pcm"},
-		"format unknown":      {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","response_format":"aiff"}`, 400, "unsupported_format", "wav, pcm"},
-		"too slow":            {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":0.2}`, 400, "invalid_speed", "0.25"},
-		"too fast":            {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":4.5}`, 400, "invalid_speed", "4"},
-		"speed zero":          {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":0}`, 400, "invalid_speed", "0.25"},
+		"not json":            {`{"model":`, 400, "", "", "invalid request body"},
+		"not utf-8":           {"{\"model\":\"mock-speech\",\"input\":\"\xff\xfe\",\"voice\":\"af_heart\"}", 400, "", "", "invalid request body"},
+		"no model":            {`{"input":"Hello.","voice":"af_heart"}`, 400, "", "model", "model is required: the id or flock/ alias of a model of kind speech"},
+		"unknown model":       {`{"model":"nope","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "", `"nope"`},
+		"a chat model":        {`{"model":"mock-8b-instruct","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "", `model "mock-8b-instruct" is a chat model: use POST /v1/chat/completions`},
+		"an image model":      {`{"model":"flock/mock-image","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "", `model "flock/mock-image" is an image model: use POST /v1/images/generations`},
+		"a decision model":    {`{"model":"laya","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "", "use POST /v1/systemone"},
+		"no input":            {`{"model":"mock-speech","voice":"af_heart"}`, 400, "", "input", "input is required: the text to speak, 1 to 4096 characters"},
+		"empty input":         {`{"model":"mock-speech","input":"","voice":"af_heart"}`, 400, "", "input", "input is required"},
+		"input too long":      {`{"model":"mock-speech","input":"` + long + `","voice":"af_heart"}`, 400, "input_too_long", "input", "input is 4097 characters; the limit is 4096"},
+		"no voice":            {`{"model":"mock-speech","input":"Hello."}`, 400, "invalid_voice", "voice", "voice is required: one of af_heart, af_bella, am_adam"},
+		"unknown voice":       {`{"model":"mock-speech","input":"Hello.","voice":"alloy"}`, 400, "invalid_voice", "voice", `voice "alloy" is not one of mock-speech's voices: af_heart, af_bella, am_adam`},
+		"format not produced": {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","response_format":"mp3"}`, 400, "unsupported_format", "response_format", `response_format "mp3" is not served by mock-speech: one of wav, pcm`},
+		"format unknown":      {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","response_format":"aiff"}`, 400, "unsupported_format", "response_format", "one of wav, pcm"},
+		"too slow":            {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":0.2}`, 400, "invalid_speed", "speed", "speed must be between 0.25 and 4.0"},
+		"too fast":            {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":4.5}`, 400, "invalid_speed", "speed", "speed must be between 0.25 and 4.0"},
+		"speed zero":          {`{"model":"mock-speech","input":"Hello.","voice":"af_heart","speed":0}`, 400, "invalid_speed", "speed", "speed must be between 0.25 and 4.0"},
 	} {
 		resp, raw := srv.post(t, "/v1/audio/speech", tc.body)
 		e := errorOf(t, raw)
-		if resp.StatusCode != tc.status || e.Error.Code != tc.code || !strings.Contains(e.Error.Message, tc.inside) {
-			t.Errorf("%s: %d %q %q, want %d %q with %q", name, resp.StatusCode, e.Error.Code, e.Error.Message, tc.status, tc.code, tc.inside)
+		if resp.StatusCode != tc.status || e.Error.Code != tc.code || e.Error.Param != tc.param || !strings.Contains(e.Error.Message, tc.inside) || e.Error.Type != "invalid_request_error" {
+			t.Errorf("%s: %d code %q param %q %q, want %d code %q param %q with %q", name, resp.StatusCode, e.Error.Code, e.Error.Param, e.Error.Message, tc.status, tc.code, tc.param, tc.inside)
 		}
 		if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
 			t.Errorf("%s: an error with Content-Type %q", name, ct)
 		}
+	}
+	// A body over 1 MiB is refused as too large, before anything else.
+	if resp, raw := srv.post(t, "/v1/audio/speech", `{"model":"mock-speech","voice":"af_heart","input":"`+strings.Repeat("a", 1<<20)+`"}`); resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(raw), "1 MiB") {
+		t.Errorf("a body over 1 MiB: %d %.100s", resp.StatusCode, raw)
 	}
 	// The limits themselves are inside: 4096 code points (not bytes), and
 	// both ends of the speed range.
@@ -281,7 +288,7 @@ func TestSpeechFailures(t *testing.T) {
 			ch <- rt.MediaError(refusal)
 		}},
 		"speech-breaks": &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
-			ch <- rt.MediaError(errors.New("kokoro: /v1/audio/speech: status 500 Internal Server Error: onnx session failed"))
+			ch <- rt.MediaError(errors.New("llamacpp: /v1/audio/speech: status 500 Internal Server Error: failed to decode audio"))
 		}},
 		"speech-silent": &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
 			ch <- rt.Chunk{Done: true, Usage: &rt.Usage{}}
@@ -296,9 +303,9 @@ func TestSpeechFailures(t *testing.T) {
 		status       int
 		code, inside string
 	}{
-		"speech-refuses":      {422, "invalid_input", "no speakable characters"},
-		"speech-refuses-late": {422, "invalid_input", "no speakable characters"},
-		"speech-breaks":       {500, "", "onnx session failed"},
+		"speech-refuses":      {422, "invalid_input", "input rejected by the model: the text has no speakable characters"},
+		"speech-refuses-late": {422, "invalid_input", "input rejected by the model: the text has no speakable characters"},
+		"speech-breaks":       {500, "", "failed to decode audio"},
 		"speech-silent":       {500, "", "no audio"},
 	} {
 		resp, raw := srv.post(t, "/v1/audio/speech", body(model))
@@ -412,28 +419,29 @@ func TestImageGeneration(t *testing.T) {
 	if err != nil || format != "png" || cfg.Width != 512 || cfg.Height != 512 {
 		t.Fatalf("image: %v %s %dx%d, want the default 512x512 png", err, format, cfg.Width, cfg.Height)
 	}
-	if out.Seed != 7 || out.Usage.Images != 1 || out.Usage.Megapixels != 0.26 || time.Since(time.Unix(out.Created, 0)) > time.Minute {
+	if out.Seed != 7 || out.Usage.Images != 1 || out.Usage.Megapixels != 0.262144 || time.Since(time.Unix(out.Created, 0)) > time.Minute {
 		t.Errorf("response: seed %d usage %+v created %d", out.Seed, out.Usage, out.Created)
 	}
 
-	// The example of the contract: 1024x1024 is 1.05 megapixels.
+	// The example of the contract: 1024x1024 is exactly 1.048576 megapixels.
 	out, img = srv.image(t, `{"model":"mock-image","prompt":"a lighthouse","size":"1024x1024","n":1,"response_format":"b64_json","output_format":"jpeg"}`)
 	cfg, format, err = image.DecodeConfig(bytes.NewReader(img))
-	if err != nil || format != "jpeg" || cfg.Width != 1024 || cfg.Height != 1024 || out.Usage.Megapixels != 1.05 {
-		t.Fatalf("image: %v %s %dx%d, %.2f megapixels", err, format, cfg.Width, cfg.Height, out.Usage.Megapixels)
+	if err != nil || format != "jpeg" || cfg.Width != 1024 || cfg.Height != 1024 || out.Usage.Megapixels != 1.048576 {
+		t.Fatalf("image: %v %s %dx%d, %v megapixels", err, format, cfg.Width, cfg.Height, out.Usage.Megapixels)
 	}
-	// No seed in the request: one was picked, it is not 0, and asking
-	// again with it gives the same image.
-	if out.Seed == 0 {
-		t.Fatal("no seed in the response of a request that named none")
+	// No seed in the request: one was picked in 1..2^53-1 (it survives
+	// JSON), and asking again with it gives the same image.
+	if out.Seed == 0 || out.Seed > 1<<53-1 {
+		t.Fatalf("picked seed %d, want one in 1..2^53-1", out.Seed)
 	}
 	again, img2 := srv.image(t, fmt.Sprintf(`{"model":"mock-image","prompt":"a lighthouse","size":"1024x1024","output_format":"jpeg","seed":%d}`, out.Seed))
 	if again.Seed != out.Seed || !bytes.Equal(img, img2) {
 		t.Error("the returned seed does not reproduce the image")
 	}
-	other, _ := srv.image(t, `{"model":"mock-image","prompt":"a lighthouse","seed":0}`)
-	if other.Seed == 0 || other.Seed == out.Seed {
-		t.Errorf("seed 0 means none given: got %d", other.Seed)
+	// 0 is "none given"; an empty size and format are the defaults.
+	other, img3 := srv.image(t, `{"model":"mock-image","prompt":"a lighthouse","seed":0,"size":"","output_format":"","response_format":""}`)
+	if cfg, format, _ := image.DecodeConfig(bytes.NewReader(img3)); other.Seed == 0 || other.Seed > 1<<53-1 || other.Seed == out.Seed || cfg.Width != 512 || format != "png" {
+		t.Errorf("seed %d, %s %dx%d; want a picked seed and the default size and format", other.Seed, format, cfg.Width, cfg.Height)
 	}
 }
 
@@ -460,32 +468,35 @@ func TestImageValidation(t *testing.T) {
 	srv := newMediaServer(t, rt.NewMockRuntime(0), nil, nil)
 	long := strings.Repeat("é", 4001)
 	for name, tc := range map[string]struct {
-		body         string
-		status       int
-		code, inside string
+		body                string
+		status              int
+		code, param, inside string
 	}{
-		"not json":           {`[1,2]`, 400, "", "invalid JSON"},
-		"no model":           {`{"prompt":"a boat"}`, 400, "", "model is required"},
-		"unknown model":      {`{"model":"nope","prompt":"a boat"}`, 404, "model_not_found", "/v1/images/generations"},
-		"a chat model":       {`{"model":"mock-8b-instruct","prompt":"a boat"}`, 404, "model_not_found", "use POST /v1/chat/completions"},
-		"a speech model":     {`{"model":"mock-speech","prompt":"a boat"}`, 404, "model_not_found", `"mock-speech" is a speech model: use POST /v1/audio/speech`},
-		"no prompt":          {`{"model":"mock-image"}`, 400, "", "prompt is required"},
-		"prompt too long":    {`{"model":"mock-image","prompt":"` + long + `"}`, 400, "prompt_too_long", "4001"},
-		"size not offered":   {`{"model":"mock-image","prompt":"a boat","size":"768x768"}`, 400, "unsupported_size", "256x256, 512x512, 1024x1024"},
-		"size not a size":    {`{"model":"mock-image","prompt":"a boat","size":"large"}`, 400, "unsupported_size", "256x256, 512x512, 1024x1024"},
-		"two images":         {`{"model":"mock-image","prompt":"a boat","n":2}`, 400, "unsupported_n", "n must be 1"},
-		"no images":          {`{"model":"mock-image","prompt":"a boat","n":0}`, 400, "unsupported_n", "n must be 1"},
-		"url":                {`{"model":"mock-image","prompt":"a boat","response_format":"url"}`, 400, "unsupported_response_format", "b64_json"},
-		"format not offered": {`{"model":"mock-image","prompt":"a boat","output_format":"webp"}`, 400, "unsupported_format", "png, jpeg"},
+		"not json":           {`[1,2]`, 400, "", "", "invalid request body"},
+		"a negative seed":    {`{"model":"mock-image","prompt":"a boat","seed":-1}`, 400, "", "", "invalid request body"},
+		"no model":           {`{"prompt":"a boat"}`, 400, "", "model", "model is required: the id or flock/ alias of a model of kind image"},
+		"unknown model":      {`{"model":"nope","prompt":"a boat"}`, 404, "model_not_found", "", `"nope"`},
+		"a chat model":       {`{"model":"mock-8b-instruct","prompt":"a boat"}`, 404, "model_not_found", "", "use POST /v1/chat/completions"},
+		"a speech model":     {`{"model":"mock-speech","prompt":"a boat"}`, 404, "model_not_found", "", `model "mock-speech" is a speech model: use POST /v1/audio/speech`},
+		"no prompt":          {`{"model":"mock-image"}`, 400, "", "prompt", "prompt is required: 1 to 4000 characters"},
+		"prompt too long":    {`{"model":"mock-image","prompt":"` + long + `"}`, 400, "prompt_too_long", "prompt", "prompt is 4001 characters; the limit is 4000"},
+		"negative too long":  {`{"model":"mock-image","prompt":"a boat","negative_prompt":"` + long + `"}`, 400, "prompt_too_long", "negative_prompt", "negative_prompt is 4001 characters; the limit is 4000"},
+		"size not offered":   {`{"model":"mock-image","prompt":"a boat","size":"768x768"}`, 400, "unsupported_size", "size", `size "768x768" is not one mock-image produces: one of 256x256, 512x512, 1024x1024`},
+		"size not a size":    {`{"model":"mock-image","prompt":"a boat","size":"large"}`, 400, "unsupported_size", "size", "one of 256x256, 512x512, 1024x1024"},
+		"two images":         {`{"model":"mock-image","prompt":"a boat","n":2}`, 400, "unsupported_n", "n", "n must be 1: one image per request"},
+		"no images":          {`{"model":"mock-image","prompt":"a boat","n":0}`, 400, "unsupported_n", "n", "n must be 1"},
+		"url":                {`{"model":"mock-image","prompt":"a boat","response_format":"url"}`, 400, "unsupported_response_format", "response_format", "nothing on the mesh hosts files; use b64_json"},
+		"another format":     {`{"model":"mock-image","prompt":"a boat","response_format":"binary"}`, 400, "unsupported_response_format", "response_format", `response_format "binary" is not supported: b64_json`},
+		"format not offered": {`{"model":"mock-image","prompt":"a boat","output_format":"webp"}`, 400, "unsupported_format", "output_format", `output_format "webp" is not served by mock-image: one of png, jpeg`},
 	} {
 		resp, raw := srv.post(t, "/v1/images/generations", tc.body)
 		e := errorOf(t, raw)
-		if resp.StatusCode != tc.status || e.Error.Code != tc.code || !strings.Contains(e.Error.Message, tc.inside) {
-			t.Errorf("%s: %d %q %q, want %d %q with %q", name, resp.StatusCode, e.Error.Code, e.Error.Message, tc.status, tc.code, tc.inside)
+		if resp.StatusCode != tc.status || e.Error.Code != tc.code || e.Error.Param != tc.param || !strings.Contains(e.Error.Message, tc.inside) {
+			t.Errorf("%s: %d code %q param %q %q, want %d code %q param %q with %q", name, resp.StatusCode, e.Error.Code, e.Error.Param, e.Error.Message, tc.status, tc.code, tc.param, tc.inside)
 		}
 	}
-	if resp, raw := srv.post(t, "/v1/images/generations", `{"model":"mock-image","prompt":"`+long[:8000]+`","size":"256x256"}`); resp.StatusCode != http.StatusOK {
-		t.Errorf("a prompt of exactly 4000 code points: status %d: %.200s", resp.StatusCode, raw)
+	if resp, raw := srv.post(t, "/v1/images/generations", `{"model":"mock-image","prompt":"`+long[:8000]+`","negative_prompt":"`+long[:8000]+`","size":"256x256"}`); resp.StatusCode != http.StatusOK {
+		t.Errorf("a prompt and a negative prompt of exactly 4000 code points: status %d: %.200s", resp.StatusCode, raw)
 	}
 	if recent := srv.eng.Requests().Recent(0); len(recent) != 1 {
 		t.Errorf("%d requests ran, want only the valid one", len(recent))
@@ -509,7 +520,7 @@ func TestImageFailures(t *testing.T) {
 		status       int
 		code, inside string
 	}{
-		"image-refuses": {422, "invalid_input", "this prompt cannot be drawn"},
+		"image-refuses": {422, "invalid_input", "input rejected by the model: this prompt cannot be drawn"},
 		"image-breaks":  {500, "", "CUDA out of memory"},
 		"image-empty":   {500, "", "no image"},
 	} {
@@ -588,7 +599,7 @@ func TestOpenAIModelListDescribesMediaModels(t *testing.T) {
 	if m := byID["mock-speech"]; m["kind"] != "speech" || join(m["voices"]) != "af_heart,af_bella,am_adam" || join(m["formats"]) != "wav,pcm" {
 		t.Errorf("speech model: %v", m)
 	}
-	if m := byID["mock-image"]; m["kind"] != "image" || join(m["sizes"]) != "256x256,512x512,1024x1024" || m["default_size"] != "512x512" {
+	if m := byID["mock-image"]; m["kind"] != "image" || join(m["sizes"]) != "256x256,512x512,1024x1024" || m["default_size"] != "512x512" || join(m["formats"]) != "png,jpeg" {
 		t.Errorf("image model: %v", m)
 	}
 	if m := byID["mock-8b-instruct"]; m["kind"] != "chat" || m["voices"] != nil || m["sizes"] != nil || m["default_size"] != nil {
@@ -633,10 +644,22 @@ func TestActivityNamesMediaKinds(t *testing.T) {
 	}
 }
 
-func TestMegapixels(t *testing.T) {
-	for size, want := range map[[2]int]float64{{1024, 1024}: 1.05, {512, 512}: 0.26, {768, 768}: 0.59, {1920, 1080}: 2.07, {256, 256}: 0.07} {
+// The megapixels of the response are exact, and the default formats are
+// the gateway's: the first of mp3, wav (speech) or png (image) the model
+// lists, else the first it lists.
+func TestMegapixelsAndDefaultFormats(t *testing.T) {
+	for size, want := range map[[2]int]float64{{1024, 1024}: 1.048576, {512, 512}: 0.262144, {768, 768}: 0.589824, {1920, 1080}: 2.0736, {256, 256}: 0.065536} {
 		if got := megapixels(size[0], size[1]); got != want {
 			t.Errorf("%dx%d = %v megapixels, want %v", size[0], size[1], got, want)
+		}
+	}
+	for formats, want := range map[string]string{"png,jpeg": "png", "jpeg,png": "png", "jpeg": "jpeg", "webp,jpeg": "webp", "": "png"} {
+		var list []string
+		if formats != "" {
+			list = strings.Split(formats, ",")
+		}
+		if got := defaultImageFormat(list); got != want {
+			t.Errorf("default of [%s] = %s, want %s", formats, got, want)
 		}
 	}
 }
@@ -656,7 +679,7 @@ func newMediaOpsServer(t *testing.T) (*httptest.Server, *modelops.Service) {
 	}
 	catalog := "models:\n" +
 		"  - {id: cat-model, artifact_url: " + pin("cat-model") + ", min_ram_mb: 4096}\n" +
-		"  - {id: kokoro-82m-fp32, quant: FP32, kind: speech, runtime: kokoro, artifact_url: " + pin("kokoro-v1.0.onnx") + ", min_ram_mb: 600,\n" +
+		"  - {id: kokoro-82m-fp32, quant: FP32, kind: speech, artifact_url: " + pin("kokoro-v1.0.onnx") + ", min_ram_mb: 600,\n" +
 		"     speech: {voices: [af_heart, am_adam], formats: [wav, pcm], sample_rate: 24000},\n" +
 		"     files: [{role: voices, url: " + pin("voices-v1.0.bin") + "}]}\n" +
 		"  - {id: flux.1-schnell-q4_0, quant: Q4_0, kind: image, runtime: sdcpp, artifact_url: " + pin("flux1-schnell-q4_0.gguf") + ", min_ram_mb: 9000,\n" +
@@ -743,7 +766,7 @@ func TestMediaModelOnDisk(t *testing.T) {
 
 	// Validation needs no load: the catalog says what the voices are.
 	status, e, _ = post("/v1/audio/speech", `{"model":"flock/kokoro-82m","input":"Hello.","voice":"alloy"}`)
-	if status != http.StatusBadRequest || e.Error.Code != "invalid_voice" || !strings.Contains(e.Error.Message, "af_heart, am_adam") {
+	if status != http.StatusBadRequest || e.Error.Code != "invalid_voice" || e.Error.Param != "voice" || !strings.Contains(e.Error.Message, "kokoro-82m-fp32's voices: af_heart, am_adam") {
 		t.Errorf("invalid voice on a model on disk: %d %+v", status, e)
 	}
 	if modelRows(t, srv)["kokoro-82m-fp32"].Loaded {
@@ -806,7 +829,7 @@ func TestMediaModelOnDisk(t *testing.T) {
 	if m := seen["cat-model"]; m.Kind != "chat" || m.Runtime != "llamacpp" || m.Voices != nil || m.PartsTotal != nil {
 		t.Errorf("catalog chat entry: %+v", m)
 	}
-	if m := seen["kokoro-82m-fp32"]; m.Kind != "speech" || m.Runtime != "kokoro" || m.Voices == nil || len(*m.Voices) != 2 || m.PartsTotal == nil || *m.PartsTotal != 2 || !m.Loaded {
+	if m := seen["kokoro-82m-fp32"]; m.Kind != "speech" || m.Runtime != "llamacpp" || m.Voices == nil || len(*m.Voices) != 2 || m.PartsTotal == nil || *m.PartsTotal != 2 || !m.Loaded {
 		t.Errorf("catalog speech entry: %+v", m)
 	}
 	if m := seen["flux.1-schnell-q4_0"]; m.Kind != "image" || m.Runtime != "sdcpp" || m.Sizes == nil || m.DefaultSize == nil || *m.DefaultSize != "1024x1024" || *m.PartsTotal != 3 {

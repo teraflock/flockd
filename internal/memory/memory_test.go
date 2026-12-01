@@ -90,30 +90,23 @@ func TestResolveContext(t *testing.T) {
 }
 
 func TestMediaFootprintMB(t *testing.T) {
-	unified := &typesv1.CapabilityProfile{RamTotalMb: 32000, Gpus: []*typesv1.GpuInfo{{Vendor: "apple", UnifiedMemory: true}}}
-	discrete := &typesv1.CapabilityProfile{RamTotalMb: 64000, Gpus: []*typesv1.GpuInfo{{Vendor: "nvidia", VramMb: 24000}}}
-	cpuOnly := &typesv1.CapabilityProfile{RamTotalMb: 16000}
 	const gb = 1 << 30
 	for name, tc := range map[string]struct {
 		ram, vram, file int64
-		hw              *typesv1.CapabilityProfile
 		want            int64
 	}{
-		// The budget on a discrete GPU is VRAM: the declared VRAM is the charge.
-		"discrete":               {9000, 8000, 5 * gb, discrete, 8000},
-		"discrete, no vram said": {9000, 0, 5 * gb, discrete, 9000},
-		// Everywhere else the model comes out of system memory.
-		"unified":       {9000, 8000, 5 * gb, unified, 9000},
-		"unified, vram": {600, 900, 5 * gb, unified, 900},
-		"cpu only":      {9000, 8000, 5 * gb, cpuOnly, 9000},
-		"no hardware":   {600, 500, 5 * gb, nil, 600},
+		// The larger of the two declared figures, as placement budgets it.
+		"ram larger":  {9000, 8000, 5 * gb, 9000},
+		"vram larger": {600, 900, 5 * gb, 900},
+		"only ram":    {9000, 0, 5 * gb, 9000},
+		"only vram":   {0, 8000, 5 * gb, 8000},
 		// The file never moves a declared figure, however large it is.
-		"declared beats the file": {600, 500, 50 * gb, unified, 600},
+		"declared beats the file": {600, 500, 50 * gb, 600},
 		// Nothing declared: the files and a margin.
-		"undeclared":       {0, 0, 5 * gb, unified, 6144},
-		"undeclared, tiny": {0, 0, 10, unified, 1},
+		"undeclared":       {0, 0, 5 * gb, 6144},
+		"undeclared, tiny": {0, 0, 10, 1},
 	} {
-		if got := MediaFootprintMB(tc.ram, tc.vram, tc.file, tc.hw); got != tc.want {
+		if got := MediaFootprintMB(tc.ram, tc.vram, tc.file); got != tc.want {
 			t.Errorf("%s: %d MB, want %d", name, got, tc.want)
 		}
 	}
