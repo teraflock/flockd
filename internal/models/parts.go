@@ -43,7 +43,7 @@ type artifactFile struct {
 	SizeBytes int64
 	Mmproj    bool
 	// Role is set for a file from ModelSpec.files: what the runtime uses
-	// it for ("voices", "vae", "text_encoder", ...).
+	// it for ("voices", "vae", "llm", ...).
 	Role string
 }
 

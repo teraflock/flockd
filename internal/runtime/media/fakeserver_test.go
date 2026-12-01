@@ -45,6 +45,13 @@ type fakeStats struct {
 	ImageFinished int            `json:"image_finished"`
 	LastSpeech    map[string]any `json:"last_speech"`
 	LastImage     map[string]any `json:"last_image"`
+	// The job API (the sd-server way of generating).
+	Jobs          []map[string]any `json:"jobs"` // every submitted body, in order
+	JobsCancelled int              `json:"jobs_cancelled"`
+	JobsCompleted int              `json:"jobs_completed"`
+	MaxGenerating int              `json:"max_generating"` // most jobs generating at once
+	Loaded        bool             `json:"loaded"`         // the weights have been read
+	Unauthorized  int              `json:"unauthorized"`   // requests refused for their key
 }
 
 // fakeSampleRate is the fake's audio: 16-bit mono, 20 ms per character.
@@ -68,10 +75,29 @@ func runFakeMediaServer(args []string) {
 	loadDelay := fs.Duration("load-delay", 0, "how long the model takes to load")
 	imageDelay := fs.Duration("image-delay", 0, "how long an image takes")
 	ignoreCancel := fs.Bool("ignore-cancel", false, "finish a generation whoever is listening")
+	// sd-server's own flags, so its real descriptor can start this fake.
+	fs.StringVar(model, "m", "", "")
+	fs.StringVar(model, "diffusion-model", "", "")
+	fs.StringVar(host, "listen-ip", "127.0.0.1", "")
+	fs.IntVar(port, "listen-port", 0, "")
+	apiKey := fs.String("api-key", "", "")
+	_ = fs.String("flash-attn", "", "")
+	llm := fs.String("llm", "", "")
+	clipL := fs.String("clip_l", "", "")
+	clipG := fs.String("clip_g", "", "")
+	t5 := fs.String("t5xxl", "", "")
 	_ = fs.Parse(args)
+	// The knobs of a test, for a descriptor whose command line is not the
+	// test's to extend.
+	if v, err := time.ParseDuration(os.Getenv("FAKE_MEDIA_IMAGE_DELAY")); err == nil {
+		*imageDelay = v
+	}
+	lazyLoad, _ := time.ParseDuration(os.Getenv("FAKE_MEDIA_LAZY_LOAD"))
+	cancelLog := os.Getenv("FAKE_MEDIA_CANCEL_LOG")
 
 	// A runtime refuses to start without its files, and says so on stderr.
-	for role, path := range map[string]string{"model": *model, "voices": *voices, "vae": *vae, "encoder": *encoder} {
+	for role, path := range map[string]string{"model": *model, "voices": *voices, "vae": *vae, "encoder": *encoder,
+		"llm": *llm, "clip_l": *clipL, "clip_g": *clipG, "t5xxl": *t5} {
 		if path == "" && role != "model" {
 			continue
 		}
@@ -94,6 +120,162 @@ func runFakeMediaServer(args []string) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"status":"ok"}`)) })
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("listening")) })
+
+	// ---- the job API, as sd-server has it ----
+	type job struct {
+		status          string
+		stage           string
+		completed, step int
+		image           string
+		errMsg          string
+		cancel          chan struct{}
+		cancelled       bool
+	}
+	var (
+		jobs       = map[string]*job{}
+		jobSeq     int
+		generating int
+		oneAtATime sync.Mutex
+	)
+	mux.HandleFunc("POST /sdcpp/v1/img_gen", func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(w, http.StatusBadRequest, `{"error":"bad json"}`)
+			return
+		}
+		prompt, _ := req["prompt"].(string)
+		switch {
+		case strings.HasPrefix(prompt, "refuse"):
+			fail(w, http.StatusBadRequest, `{"error":"width and height must be multiples of 16"}`)
+			return
+		case strings.HasPrefix(prompt, "busy"):
+			fail(w, http.StatusTooManyRequests, `{"error":"queue is full"}`)
+			return
+		}
+		steps := 1
+		if sp, ok := req["sample_params"].(map[string]any); ok {
+			if n, ok := sp["sample_steps"].(float64); ok && n > 0 {
+				steps = int(n)
+			}
+		}
+		width, _ := req["width"].(float64)
+		height, _ := req["height"].(float64)
+		mu.Lock()
+		jobSeq++
+		id := fmt.Sprintf("job-%d", jobSeq)
+		j := &job{status: "queued", stage: "waiting", step: steps, cancel: make(chan struct{})}
+		jobs[id] = j
+		stats.Jobs = append(stats.Jobs, req)
+		first := !stats.Loaded
+		mu.Unlock()
+
+		go func() {
+			set := func(f func()) {
+				mu.Lock()
+				f()
+				mu.Unlock()
+			}
+			wait := func(d time.Duration) bool {
+				select {
+				case <-time.After(d):
+					return true
+				case <-j.cancel:
+					return false
+				}
+			}
+			oneAtATime.Lock()
+			defer oneAtATime.Unlock()
+			select {
+			case <-j.cancel:
+				return // cancelled while queued
+			default:
+			}
+			set(func() {
+				j.status, j.stage = "generating", "preparing"
+				generating++
+				stats.MaxGenerating = max(stats.MaxGenerating, generating)
+			})
+			defer set(func() { generating-- })
+			// The weights are read by the first generation, not at start.
+			if first && !wait(lazyLoad) {
+				return
+			}
+			set(func() { stats.Loaded = true })
+			set(func() { j.stage = "sampling" })
+			// A prompt that starts with "slow" is a generation that will
+			// not finish within any test.
+			delay := *imageDelay
+			if strings.HasPrefix(prompt, "slow") {
+				delay = time.Minute
+			}
+			for n := 1; n <= steps; n++ {
+				if !wait(delay / time.Duration(steps)) {
+					return
+				}
+				set(func() { j.completed = n })
+			}
+			set(func() { j.stage = "vae_decode" })
+			if strings.HasPrefix(prompt, "boom") {
+				set(func() { j.status, j.errMsg = "failed", "out of memory while decoding" })
+				return
+			}
+			w, h := int(width), int(height)
+			if strings.HasPrefix(prompt, "wrong-size") {
+				w, h = 8, 8
+			}
+			set(func() {
+				j.image = base64.StdEncoding.EncodeToString(fakePNG(w, h))
+				j.status, j.stage = "completed", "encoding"
+				stats.JobsCompleted++
+			})
+		}()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"id":%q,"kind":"img_gen","status":"queued","created":%d,"poll_url":"/sdcpp/v1/jobs/%s"}`, id, time.Now().UnixMilli(), id)
+	})
+	mux.HandleFunc("GET /sdcpp/v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		j, ok := jobs[r.PathValue("id")]
+		if !ok {
+			fail(w, http.StatusNotFound, `{"error":"no such job"}`)
+			return
+		}
+		out := map[string]any{"id": r.PathValue("id"), "status": j.status,
+			"progress": map[string]any{"stage": j.stage, "completed": j.completed, "total": j.step, "unit": "step"}}
+		if j.status == "completed" {
+			// generation_info is what the real server adds: paths on this machine.
+			out["result"] = map[string]any{"output_format": "png", "images": []map[string]any{
+				{"index": 0, "b64_json": j.image, "generation_info": "Model: " + *model}}}
+		}
+		if j.status == "failed" {
+			out["error"] = map[string]any{"code": "generation_failed", "message": j.errMsg}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("POST /sdcpp/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		j, ok := jobs[r.PathValue("id")]
+		if !ok {
+			fail(w, http.StatusNotFound, `{"error":"no such job"}`)
+			return
+		}
+		if !j.cancelled && j.status != "completed" && j.status != "failed" {
+			j.cancelled, j.status = true, "cancelled"
+			close(j.cancel)
+			stats.JobsCancelled++
+			if cancelLog != "" {
+				f, err := os.OpenFile(cancelLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+				if err == nil {
+					fmt.Fprintln(f, r.PathValue("id"))
+					_ = f.Close()
+				}
+			}
+		}
+		_, _ = w.Write([]byte(`{"status":"cancelled"}`))
+	})
 	mux.HandleFunc("GET /debug/stats", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -202,7 +384,21 @@ func runFakeMediaServer(args []string) {
 		fmt.Fprintln(os.Stderr, "fake-media:", err)
 		os.Exit(1)
 	}
-	_ = http.Serve(l, mux) //nolint:gosec // test helper
+	// With a key, everything but the test's own back door needs it.
+	handler := http.Handler(mux)
+	if *apiKey != "" {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, "/debug/") && r.Header.Get("Authorization") != "Bearer "+*apiKey {
+				mu.Lock()
+				stats.Unauthorized++
+				mu.Unlock()
+				fail(w, http.StatusUnauthorized, `{"error":"invalid api key"}`)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
+	_ = http.Serve(l, handler) //nolint:gosec // test helper
 	os.Exit(0)
 }
 

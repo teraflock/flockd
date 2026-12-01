@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
@@ -54,7 +59,7 @@ models:
       price_per_megapixel: 0
     files:
       - {role: vae, url: "https://example.test/flux/ae.safetensors", sha256: eeee, size_bytes: 300}
-      - {role: text_encoder, url: "https://example.test/flux/clip_l.safetensors", sha256: ffff, size_bytes: 400}
+      - {role: clip_l, url: "https://example.test/flux/clip_l.safetensors", sha256: ffff, size_bytes: 400}
 `
 
 func mediaCatalog(t *testing.T) *Catalog {
@@ -95,7 +100,7 @@ func TestCatalogMediaFields(t *testing.T) {
 	if spec.GetKind() != typesv1.ModelKind_MODEL_KIND_IMAGE || spec.GetRuntime() != "sdcpp" || len(spec.GetFiles()) != 2 {
 		t.Fatalf("spec kind %v runtime %q files %d", spec.GetKind(), spec.GetRuntime(), len(spec.GetFiles()))
 	}
-	if f := spec.GetFiles()[1]; f.GetRole() != "text_encoder" || f.GetUrl() != "https://example.test/flux/clip_l.safetensors" || f.GetSha256() != "ffff" || f.GetSizeBytes() != 400 {
+	if f := spec.GetFiles()[1]; f.GetRole() != "clip_l" || f.GetUrl() != "https://example.test/flux/clip_l.safetensors" || f.GetSha256() != "ffff" || f.GetSizeBytes() != 400 {
 		t.Errorf("file %+v", f)
 	}
 	if chat.Spec().GetKind() != typesv1.ModelKind_MODEL_KIND_CHAT || chat.Spec().GetRuntime() != "" {
@@ -166,7 +171,7 @@ func mediaFixture(id, srvURL string, kind typesv1.ModelKind, main string, roles 
 	blob := []byte("weights of " + main)
 	blobs[main] = blob
 	spec := &typesv1.ModelSpec{Id: id, Kind: kind, Runtime: "fake", ArtifactUrl: srvURL + "/" + main, Sha256: shaOf(blob), SizeBytes: uint64(len(blob))}
-	for _, role := range []string{"voices", "vae", "text_encoder", "text_encoder_2"} {
+	for _, role := range []string{"voices", "vae", "clip_l", "t5xxl"} {
 		name, ok := roles[role]
 		if !ok {
 			continue
@@ -186,7 +191,7 @@ func TestMediaModelIsStoredByUpstreamNamesWithItsFiles(t *testing.T) {
 	srv := artifactServer(t, blobs)
 	defer srv.Close()
 	spec := mediaFixture("flux.1-schnell-q4_0", srv.URL, typesv1.ModelKind_MODEL_KIND_IMAGE, "flux1-schnell.safetensors",
-		map[string]string{"vae": "ae.safetensors", "text_encoder": "clip_l.safetensors", "text_encoder_2": "t5xxl_fp16.safetensors"}, blobs)
+		map[string]string{"vae": "ae.safetensors", "clip_l": "clip_l.safetensors", "t5xxl": "t5xxl_fp16.safetensors"}, blobs)
 
 	dir := t.TempDir()
 	m, err := NewManager(dir, 0, quietLog())
@@ -203,8 +208,8 @@ func TestMediaModelIsStoredByUpstreamNamesWithItsFiles(t *testing.T) {
 	}
 	want := []ArtifactFile{
 		{Role: "vae", Path: filepath.Join(home, "ae.safetensors")},
-		{Role: "text_encoder", Path: filepath.Join(home, "clip_l.safetensors")},
-		{Role: "text_encoder_2", Path: filepath.Join(home, "t5xxl_fp16.safetensors")},
+		{Role: "clip_l", Path: filepath.Join(home, "clip_l.safetensors")},
+		{Role: "t5xxl", Path: filepath.Join(home, "t5xxl_fp16.safetensors")},
 	}
 	if len(a.Files) != len(want) {
 		t.Fatalf("files %+v, want %+v", a.Files, want)
@@ -375,5 +380,76 @@ func TestLocalMediaModel(t *testing.T) {
 	spec.Files[0].Sha256 = shaOf([]byte("other"))
 	if _, err := m.EnsureArtifact(context.Background(), spec, OriginOperator); err == nil {
 		t.Error("a local file by role with the wrong hash was served")
+	}
+}
+
+// Two models that pin the same file (the first image models share one
+// text encoder) hold it once: the second model's copy is a link to the
+// first one's, nothing is downloaded for it, and removing either model
+// leaves the other whole.
+func TestModelsShareAFileTheyBothPin(t *testing.T) {
+	blobs := map[string][]byte{}
+	var fetched sync.Map
+	inner := artifactServer(t, blobs)
+	defer inner.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := fetched.LoadOrStore(r.URL.Path, new(atomic.Int32))
+		n.(*atomic.Int32).Add(1)
+		resp, err := http.Get(inner.URL + "/" + filepath.Base(r.URL.Path))
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer srv.Close()
+
+	klein := mediaFixture("flux.2-klein", srv.URL+"/klein", typesv1.ModelKind_MODEL_KIND_IMAGE, "klein.gguf", map[string]string{"vae": "vae.safetensors"}, blobs)
+	zimage := mediaFixture("z-image-turbo", srv.URL+"/zimage", typesv1.ModelKind_MODEL_KIND_IMAGE, "zimage.gguf", map[string]string{"vae": "zvae.safetensors"}, blobs)
+	// The shared text encoder: one file, served at one URL, pinned by both.
+	llm := bytes.Repeat([]byte("qwen3-4b "), 400)
+	blobs["Qwen3-4B-Q4_K_M.gguf"] = llm
+	shared := func() *typesv1.ArtifactFile {
+		return &typesv1.ArtifactFile{Role: "llm", Url: srv.URL + "/shared/Qwen3-4B-Q4_K_M.gguf", Sha256: shaOf(llm), SizeBytes: uint64(len(llm))}
+	}
+	klein.Files, zimage.Files = append(klein.Files, shared()), append(zimage.Files, shared())
+
+	dir := t.TempDir()
+	m, _ := NewManager(dir, 0, quietLog())
+	if _, err := m.EnsureArtifact(context.Background(), klein, OriginMesh); err != nil {
+		t.Fatal(err)
+	}
+	a, err := m.EnsureArtifact(context.Background(), zimage, OriginMesh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := fetched.Load("/shared/Qwen3-4B-Q4_K_M.gguf")
+	if got := n.(*atomic.Int32).Load(); got != 1 {
+		t.Errorf("the shared file was downloaded %d times, want once", got)
+	}
+	first := filepath.Join(dir, "flux.2-klein", "Qwen3-4B-Q4_K_M.gguf")
+	second := filepath.Join(dir, "z-image-turbo", "Qwen3-4B-Q4_K_M.gguf")
+	if len(a.Files) != 2 || a.Files[1] != (ArtifactFile{Role: "llm", Path: second}) {
+		t.Fatalf("second model's files: %+v", a.Files)
+	}
+	fa, errA := os.Stat(first)
+	fb, errB := os.Stat(second)
+	if errA != nil || errB != nil || !os.SameFile(fa, fb) {
+		t.Fatalf("the two models do not hold the same file on disk (%v, %v)", errA, errB)
+	}
+	if err := m.Verify("z-image-turbo"); err != nil {
+		t.Fatalf("the second model does not verify: %v", err)
+	}
+	// Removing the first model leaves the second whole.
+	if err := m.Remove("flux.2-klein"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(second); err != nil || !bytes.Equal(got, llm) {
+		t.Fatalf("after removing the first model the shared file is gone from the second: %v", err)
+	}
+	if err := m.Verify("z-image-turbo"); err != nil {
+		t.Fatal(err)
 	}
 }

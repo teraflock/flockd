@@ -3,6 +3,8 @@ package media
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,7 +90,11 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
 	}
-	launch := Launch{Model: m, Host: "127.0.0.1", Port: port, Accel: sel.Accel, Budget: res}
+	key, err := newAPIKey()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
+	}
+	launch := Launch{Model: m, Host: "127.0.0.1", Port: port, Accel: sel.Accel, Budget: res, APIKey: key}
 	args, err := a.Desc.Args(launch)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %s: %w", a.Desc.Family, m.ID, err)
@@ -106,6 +112,13 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		log:           a.logger().With("model", m.ID, "runtime", a.Desc.Family, "runtime_build", sel.BuildID),
 		progressEvery: a.ProgressInterval,
 	}
+	inst.life, inst.endAll = context.WithCancel(context.Background())
+	if a.Desc.BearerAuth {
+		inst.apiKey = key
+	}
+	if n := a.Desc.MaxConcurrent; n > 0 {
+		inst.sem = make(chan struct{}, n)
+	}
 	if inst.progressEvery <= 0 {
 		inst.progressEvery = rt.MediaProgressInterval
 	}
@@ -121,7 +134,42 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		}
 		return nil, err
 	}
+	if err := inst.warmUp(ctx); err != nil {
+		_ = inst.Shutdown(context.Background())
+		return nil, err
+	}
 	return inst, nil
+}
+
+// newAPIKey makes the per-process secret of Launch.APIKey.
+func newAPIKey() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("api key: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// warmUp runs the family's warm-up generation, if it has one, so that
+// Load returns with the weights in memory.
+func (i *instance) warmUp(ctx context.Context) error {
+	if i.desc.WarmUp == nil || i.spec.Image == nil {
+		return nil
+	}
+	req := i.desc.WarmUp(i.spec)
+	if req == nil {
+		return nil
+	}
+	start := time.Now()
+	stream, err := i.paint(ctx, req)
+	if err == nil {
+		_, err = rt.DrainMedia(stream)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %s: the warm-up generation failed: %w", i.desc.Family, i.spec.ID, err)
+	}
+	i.log.Info("model warmed up", "took", time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 type instance struct {
@@ -135,8 +183,79 @@ type instance struct {
 	client        *http.Client
 	log           *slog.Logger
 	progressEvery time.Duration
+	// apiKey is sent as a bearer token with every request ("" = none).
+	apiKey string
+	// sem holds one token per request the runtime is working on (nil =
+	// no limit).
+	sem chan struct{}
+	// life ends when the instance shuts down: every request in flight is
+	// then cancelled at the runtime before the process is stopped.
+	life   context.Context
+	endAll context.CancelFunc
 
 	inflight atomic.Int64
+}
+
+// requestContext is ctx, also ended by the instance shutting down.
+func (i *instance) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	genCtx, cancel := context.WithCancel(ctx)
+	if i.life == nil {
+		return genCtx, cancel
+	}
+	stop := context.AfterFunc(i.life, cancel)
+	return genCtx, func() { stop(); cancel() }
+}
+
+// acquire takes one of the runtime's request slots, reporting progress
+// while it waits; false when ctx ended first.
+func (i *instance) acquire(ctx context.Context, ch chan<- rt.Chunk) bool {
+	if i.sem == nil {
+		return true
+	}
+	tick := time.NewTicker(i.progressEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case i.sem <- struct{}{}:
+			return true
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+			if !rt.SendChunk(ctx, ch, rt.Chunk{Media: &rt.MediaPiece{}}) {
+				return false
+			}
+		}
+	}
+}
+
+func (i *instance) release() {
+	if i.sem != nil {
+		<-i.sem
+	}
+}
+
+// newRequest builds a request to the runtime, with its key when the
+// family uses one.
+func (i *instance) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
+	var payload io.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("marshal request: %w", err)
+		}
+		payload = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, i.baseURL+path, payload)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if i.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+i.apiKey)
+	}
+	return req, nil
 }
 
 func (i *instance) healthPath() string {
@@ -150,7 +269,7 @@ func (i *instance) healthPath() string {
 func (i *instance) checkHealth(ctx context.Context) error {
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(hctx, http.MethodGet, i.baseURL+i.healthPath(), nil)
+	req, err := i.newRequest(hctx, http.MethodGet, i.healthPath(), nil)
 	if err != nil {
 		return err
 	}
@@ -198,12 +317,16 @@ type consumer func(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk)
 // chunk. Closing the stream, or ctx ending, stops the request at the
 // runtime.
 func (i *instance) run(ctx context.Context, path string, body map[string]any, consume consumer, progress func(context.Context) (int, bool)) rt.TokenStream {
-	genCtx, cancel := context.WithCancel(ctx)
+	genCtx, cancel := i.requestContext(ctx)
 	ch := make(chan rt.Chunk, 8)
 	i.inflight.Add(1)
 	go func() {
 		defer close(ch)
 		defer i.inflight.Add(-1)
+		if !i.acquire(genCtx, ch) {
+			return
+		}
+		defer i.release()
 
 		answered := make(chan answer, 1)
 		go func() {
@@ -246,7 +369,7 @@ func (i *instance) run(ctx context.Context, path string, body map[string]any, co
 		defer ans.resp.Body.Close()
 		if ans.resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(ans.resp.Body, 64<<10))
-			rt.SendChunk(genCtx, ch, rt.MediaError(i.refusal(path, ans.resp, raw)))
+			rt.SendChunk(genCtx, ch, rt.MediaError(i.refusal(path, ans.resp.StatusCode, raw)))
 			return
 		}
 		usage, err := consume(genCtx, ans.resp, ch)
@@ -287,16 +410,16 @@ func (i *instance) stopAtRuntime() {
 	i.sup.Kill()
 }
 
-// refusal is the error for a non-200 answer: an *rt.InvalidInputError
+// refusal is the error for a non-2xx answer: an *rt.InvalidInputError
 // when the runtime refused the input itself, an ordinary error otherwise.
-func (i *instance) refusal(path string, resp *http.Response, raw []byte) error {
+func (i *instance) refusal(path string, status int, raw []byte) error {
 	msg := runtimeErrorMessage(raw)
 	if i.desc.ErrorMessage != nil {
 		msg = i.desc.ErrorMessage(raw)
 	}
-	invalid := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+	invalid := status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
 	if i.desc.InvalidInput != nil {
-		invalid = i.desc.InvalidInput(resp.StatusCode, raw)
+		invalid = i.desc.InvalidInput(status, raw)
 	}
 	if invalid {
 		if msg == "" {
@@ -304,7 +427,7 @@ func (i *instance) refusal(path string, resp *http.Response, raw []byte) error {
 		}
 		return &rt.InvalidInputError{Msg: msg}
 	}
-	return fmt.Errorf("%s: %s: status %s: %s", i.desc.Family, path, resp.Status, msg)
+	return fmt.Errorf("%s: %s: status %d %s: %s", i.desc.Family, path, status, http.StatusText(status), msg)
 }
 
 // runtimeErrorMessage reads the reason out of the error shapes
@@ -343,15 +466,10 @@ func runtimeErrorMessage(raw []byte) string {
 //
 //bodyclose:handled
 func (i *instance) post(ctx context.Context, path string, body map[string]any) (*http.Response, error) {
-	buf, err := json.Marshal(body)
+	req, err := i.newRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.baseURL+path, bytes.NewReader(buf))
-	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
 	return i.client.Do(req)
 }
 
@@ -376,7 +494,18 @@ func (i *instance) Health(ctx context.Context) (rt.Stats, error) {
 	return st, nil
 }
 
+// Shutdown stops what the runtime is working on, then the runtime. In
+// that order: a server without signal handlers dies on the spot when it
+// is terminated, so a job is cancelled through its API first, where it
+// has one.
 func (i *instance) Shutdown(ctx context.Context) error {
+	if i.endAll != nil {
+		i.endAll()
+		deadline := time.Now().Add(3 * time.Second)
+		for i.inflight.Load() > 0 && time.Now().Before(deadline) && ctx.Err() == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	if i.sup != nil {
 		i.sup.Stop(ctx)
 	}

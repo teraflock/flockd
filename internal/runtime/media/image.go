@@ -30,6 +30,9 @@ func (i *instance) paint(ctx context.Context, req *rt.ImageRequest) (rt.TokenStr
 	if err := i.spec.Image.CheckImage(req); err != nil {
 		return nil, err
 	}
+	if i.desc.Image.Jobs != nil {
+		return i.paintJob(ctx, req), nil
+	}
 	body := map[string]any{
 		"model":           i.spec.ID,
 		"prompt":          req.Prompt,
@@ -93,7 +96,14 @@ func imageFromResponse(raw []byte, req *rt.ImageRequest) ([]byte, error) {
 	if len(out.Data) == 0 || out.Data[0].B64 == "" {
 		return nil, errNoData
 	}
-	b64 := out.Data[0].B64
+	return imageFromBase64(out.Data[0].B64, req)
+}
+
+// imageFromBase64 is imageFromResponse for the base64 file itself.
+func imageFromBase64(b64 string, req *rt.ImageRequest) ([]byte, error) {
+	if b64 == "" {
+		return nil, errNoData
+	}
 	// Some servers answer with a data: URL in b64_json.
 	if rest, ok := strings.CutPrefix(b64, "data:"); ok {
 		if _, payload, found := strings.Cut(rest, ","); found {

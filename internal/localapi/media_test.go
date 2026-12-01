@@ -661,7 +661,7 @@ func newMediaOpsServer(t *testing.T) (*httptest.Server, *modelops.Service) {
 		"     files: [{role: voices, url: " + pin("voices-v1.0.bin") + "}]}\n" +
 		"  - {id: flux.1-schnell-q4_0, quant: Q4_0, kind: image, runtime: sdcpp, artifact_url: " + pin("flux1-schnell-q4_0.gguf") + ", min_ram_mb: 9000,\n" +
 		"     image: {sizes: [\"512x512\", \"1024x1024\"], default_size: \"1024x1024\", steps: 4, guidance: 1.0, formats: [png, jpeg]},\n" +
-		"     files: [{role: vae, url: " + pin("ae.safetensors") + "}, {role: text_encoder, url: " + pin("clip_l.safetensors") + "}]}\n"
+		"     files: [{role: vae, url: " + pin("ae.safetensors") + "}, {role: clip_l, url: " + pin("clip_l.safetensors") + "}]}\n"
 	dir := t.TempDir()
 	catPath := filepath.Join(dir, "catalog.yaml")
 	if err := os.WriteFile(catPath, []byte(catalog), 0o600); err != nil {

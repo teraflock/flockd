@@ -22,76 +22,40 @@ import (
 	"github.com/teraflock/flockd/internal/runtime/llamacpp"
 )
 
-// The two families the daemon knows are registered, marked provisional,
-// and their command lines carry every file of the model: the main
-// artifact and each file by role. Flag names are the spikes' to confirm
-// and are not pinned here.
-func TestProvisionalFamilies(t *testing.T) {
+// The families the daemon knows are registered under the names the
+// catalog uses. kokoro is still provisional and says so; its command line
+// carries the model and its voices file (flag names are its spike's to
+// confirm and are not pinned here).
+func TestKnownFamilies(t *testing.T) {
 	if got := Families(); !slices.Equal(got, []string{"kokoro", "sdcpp"}) {
 		t.Fatalf("families = %v", got)
-	}
-	voice := rt.ModelSpec{ID: "kokoro-82m", Path: "/m/kokoro.onnx", Speech: &rt.SpeechModel{},
-		Files: []rt.ModelFile{{Role: RoleVoices, Path: "/m/voices.bin"}}}
-	img := rt.ModelSpec{ID: "flux", Path: "/m/flux.safetensors", Image: &rt.ImageModel{}, Files: []rt.ModelFile{
-		{Role: RoleVAE, Path: "/m/ae.safetensors"}, {Role: RoleTextEncoder, Path: "/m/clip_l.safetensors"},
-		{Role: RoleTextEncoder2, Path: "/m/t5xxl.safetensors"}}}
-
-	for family, m := range map[string]rt.ModelSpec{"kokoro": voice, "sdcpp": img} {
-		d, ok := Lookup(family)
-		if !ok || !d.Provisional || d.Family != family || d.Binary == "" {
-			t.Fatalf("%s: %+v, known=%v", family, d, ok)
-		}
-		if !d.serves(m.MediaKind()) || len(d.Kinds) != 1 {
-			t.Errorf("%s serves %v", family, d.Kinds)
-		}
-		args, err := d.Args(Launch{Model: m, Host: "127.0.0.1", Port: 4321})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, want := range append([]string{m.Path, "127.0.0.1", "4321"}, paths(m.Files)...) {
-			if !slices.Contains(args, want) {
-				t.Errorf("%s: args %v do not carry %s", family, args, want)
-			}
-		}
-		// A model without the files the runtime needs is refused, naming
-		// the role.
-		bare := m
-		bare.Files = nil
-		if _, err := d.Args(Launch{Model: bare, Host: "127.0.0.1", Port: 1}); err == nil || !strings.Contains(err.Error(), "role") {
-			t.Errorf("%s without its files: err = %v", family, err)
-		}
 	}
 	if _, ok := Lookup("llamacpp"); ok {
 		t.Error("llama.cpp is not a media family")
 	}
-}
+	k, _ := Lookup("kokoro")
+	sd, _ := Lookup("sdcpp")
+	if !k.Provisional || sd.Provisional {
+		t.Errorf("provisional: kokoro %v (want true: its spike has not reported), sdcpp %v", k.Provisional, sd.Provisional)
+	}
+	if !k.serves(rt.KindSpeech) || k.serves(rt.KindImage) || !sd.serves(rt.KindImage) || sd.serves(rt.KindSpeech) {
+		t.Errorf("kinds: kokoro %v, sdcpp %v", k.Kinds, sd.Kinds)
+	}
 
-func paths(files []rt.ModelFile) []string {
-	out := make([]string, len(files))
-	for n, f := range files {
-		out[n] = f.Path
+	voice := rt.ModelSpec{ID: "kokoro-82m", Path: "/m/kokoro.onnx", Speech: &rt.SpeechModel{},
+		Files: []rt.ModelFile{{Role: RoleVoices, Path: "/m/voices.bin"}}}
+	args, err := k.Args(Launch{Model: voice, Host: "127.0.0.1", Port: 4321})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out
-}
-
-// sd.cpp's generation settings travel inside the prompt; the settings a
-// plain OpenAI body would carry are gone from it.
-func TestStableDiffusionCppBody(t *testing.T) {
-	d, _ := Lookup("sdcpp")
-	body := map[string]any{"prompt": "a boat", "seed": uint64(7), "steps": 4, "guidance": 1.0, "negative_prompt": "blurry", "size": "64x64"}
-	d.Image.Body(body, rt.ModelSpec{}, &rt.ImageRequest{Prompt: "a boat", NegativePrompt: "blurry", Seed: 7, Steps: 4, Guidance: 1})
-	prompt, _ := body["prompt"].(string)
-	rest, ok := strings.CutPrefix(prompt, "a boat<sd_cpp_extra_args>")
-	raw, closed := strings.CutSuffix(rest, "</sd_cpp_extra_args>")
-	var extra map[string]any
-	if !ok || !closed || json.Unmarshal([]byte(raw), &extra) != nil {
-		t.Fatalf("prompt = %q", prompt)
+	for _, want := range []string{"/m/kokoro.onnx", "/m/voices.bin", "127.0.0.1", "4321"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("kokoro args %v do not carry %s", args, want)
+		}
 	}
-	if extra["seed"] != 7.0 || extra["steps"] != 4.0 || extra["cfg_scale"] != 1.0 || extra["negative_prompt"] != "blurry" {
-		t.Errorf("extra args %v", extra)
-	}
-	if _, ok := body["seed"]; ok || body["size"] != "64x64" {
-		t.Errorf("body %v", body)
+	voice.Files = nil
+	if _, err := k.Args(Launch{Model: voice, Host: "127.0.0.1", Port: 1}); err == nil || !strings.Contains(err.Error(), "voices") {
+		t.Errorf("kokoro without its voices file: err = %v", err)
 	}
 }
 

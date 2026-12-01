@@ -40,7 +40,7 @@ func fakeFamily(extra ...string) Descriptor {
 					return nil, os.ErrNotExist
 				}
 				args = append(args, "--vae", vae)
-				if e := l.Model.FilePath(RoleTextEncoder); e != "" {
+				if e := l.Model.FilePath(RoleClipL); e != "" {
 					args = append(args, "--encoder", e)
 				}
 			}
@@ -96,7 +96,7 @@ func imageModel(t *testing.T) rt.ModelSpec {
 	f := writeFiles(t, "flux1-schnell.safetensors", "ae.safetensors", "clip_l.safetensors")
 	return rt.ModelSpec{
 		ID: "flux.1-schnell", Runtime: "fake", Path: f["flux1-schnell.safetensors"],
-		Files: []rt.ModelFile{{Role: RoleVAE, Path: f["ae.safetensors"]}, {Role: RoleTextEncoder, Path: f["clip_l.safetensors"]}},
+		Files: []rt.ModelFile{{Role: RoleVAE, Path: f["ae.safetensors"]}, {Role: RoleClipL, Path: f["clip_l.safetensors"]}},
 		Image: &rt.ImageModel{Sizes: []string{"64x64", "640x480"}, DefaultSize: "64x64", Steps: 4, Guidance: 1, Formats: []string{"png", "jpeg"}},
 	}
 }
@@ -277,7 +277,7 @@ func TestImageEndToEnd(t *testing.T) {
 	inst := load(t, fakeAdapter(t, fakeFamily("--image-delay", "300ms")), m)
 
 	st := stats(t, inst)
-	for _, want := range [][2]string{{"--model", m.Path}, {"--vae", m.FilePath(RoleVAE)}, {"--encoder", m.FilePath(RoleTextEncoder)}} {
+	for _, want := range [][2]string{{"--model", m.Path}, {"--vae", m.FilePath(RoleVAE)}, {"--encoder", m.FilePath(RoleClipL)}} {
 		at := slices.Index(st.Args, want[0])
 		if at < 0 || at+1 >= len(st.Args) || st.Args[at+1] != want[1] {
 			t.Errorf("server args %v: want %s %s", st.Args, want[0], want[1])

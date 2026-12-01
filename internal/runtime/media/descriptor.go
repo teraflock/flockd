@@ -22,13 +22,15 @@ import (
 )
 
 // File roles (ModelSpec.files[].role), as the catalog and the proto spell
-// them. The main artifact has no role: it is ModelSpec.Path.
+// them. The main artifact has no role: it is ModelSpec.Path. The image
+// roles are the runtime's own names for the slots a split model fills.
 const (
-	RoleVoices       = "voices"         // speech: the voice pack
-	RoleVAE          = "vae"            // image: the VAE
-	RoleTextEncoder  = "text_encoder"   // image: the (first) text encoder
-	RoleTextEncoder2 = "text_encoder_2" // image: the second text encoder
-	RoleLLM          = "llm"            // image: an LLM used as text encoder
+	RoleVoices = "voices" // speech: the voice pack
+	RoleVAE    = "vae"    // image: the VAE
+	RoleLLM    = "llm"    // image: an LLM used as text encoder (Qwen, Mistral)
+	RoleClipL  = "clip_l" // image: the CLIP-L text encoder
+	RoleClipG  = "clip_g" // image: the CLIP-G text encoder
+	RoleT5XXL  = "t5xxl"  // image: the T5-XXL text encoder
 )
 
 // CancelMode is how a request is stopped at the runtime.
@@ -61,6 +63,10 @@ type Launch struct {
 	Accel string
 	// Budget is the operator's resource ceiling for this load.
 	Budget rt.ResourceBudget
+	// APIKey is a random secret made for this one server process. A
+	// family with BearerAuth passes it on the command line; the adapter
+	// then sends it with every request.
+	APIKey string
 }
 
 // Descriptor is everything the adapter needs to know about one runtime
@@ -100,8 +106,25 @@ type Descriptor struct {
 	// fails; 0 = 120 s.
 	StartTimeout time.Duration
 
-	// Cancel is how a cancelled request is stopped at the runtime.
+	// Cancel is how a cancelled request is stopped at the runtime, for a
+	// request made as one synchronous call. A family with an image job
+	// API (ImageQuirks.Jobs) cancels the job instead.
 	Cancel CancelMode
+	// BearerAuth: the server is started with Launch.APIKey as its API key
+	// and every request, the health probe included, carries it as a
+	// bearer token. It is how the adapter knows it is talking to its own
+	// child: a runtime that fails to bind its port can exit quietly while
+	// another process answers there, and that one answers 401.
+	BearerAuth bool
+	// MaxConcurrent is how many requests the server takes at once; more
+	// wait in the adapter, never in the runtime. 0 = no limit here.
+	MaxConcurrent int
+	// WarmUp returns a small image request to run once, right after the
+	// server is listening, for a runtime that only reads the weights on
+	// its first request: the load then ends when the model is in memory,
+	// not when the port is open, and the first customer does not pay for
+	// it. nil = listening is loaded.
+	WarmUp func(m rt.ModelSpec) *rt.ImageRequest
 
 	// Speech and Image are the request and response quirks per kind.
 	Speech SpeechQuirks
@@ -143,6 +166,50 @@ type ImageQuirks struct {
 	// for the progress pieces sent while it works. nil (or ok false):
 	// the runtime cannot say, and progress is reported as 0.
 	Progress func(ctx context.Context, c *http.Client, baseURL string) (permille int, ok bool)
+	// Jobs, when set, replaces the one synchronous call (Path, Body,
+	// Progress) with the runtime's job API: submit, poll, cancel.
+	Jobs *ImageJobs
+}
+
+// ImageJobs is the second request style, for a runtime whose plain
+// generation call cannot be watched or stopped: a generation is a job
+// that is submitted, polled for progress and its result, and cancelled
+// by a call of its own.
+type ImageJobs struct {
+	// Submit is the request that starts a generation: POST path with a
+	// JSON body. Any 2xx answer means the job exists.
+	Submit func(m rt.ModelSpec, req *rt.ImageRequest) (path string, body map[string]any)
+	// Started reads the job's id from the answer to Submit.
+	Started func(raw []byte) (id string, err error)
+	// PollPath is the GET that reports a job; CancelPath the POST that
+	// cancels it.
+	PollPath   func(id string) string
+	CancelPath func(id string) string
+	// State reads the answer to a poll.
+	State func(raw []byte) (JobState, error)
+	// PollInterval is how often a job is polled; 0 = one second.
+	PollInterval time.Duration
+}
+
+// JobStatus is where a job stands.
+type JobStatus int
+
+const (
+	JobRunning   JobStatus = iota // queued or generating
+	JobDone                       // JobState.Image is the result
+	JobFailed                     // JobState.Error says why
+	JobCancelled                  // stopped at the runtime
+)
+
+// JobState is one poll of a job.
+type JobState struct {
+	Status JobStatus
+	// Permille is how far along a running job is, 0..1000.
+	Permille int
+	// Image is the result of a finished job: the file, base64.
+	Image string
+	// Error is the runtime's reason for a failed job.
+	Error string
 }
 
 // serves reports whether the family serves kind k.

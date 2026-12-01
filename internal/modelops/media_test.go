@@ -66,7 +66,7 @@ func mediaHarness(t *testing.T) (*Service, *engine.Engine, *recordingRuntime) {
 		"  - id: flux\n    kind: image\n    runtime: fake\n" + artifact("flux1-schnell.safetensors") +
 		"    min_ram_mb: 9000\n    min_vram_mb: 8000\n" +
 		"    image: {sizes: [\"512x512\", \"1024x1024\"], default_size: \"1024x1024\", steps: 4, guidance: 1.0, formats: [png, jpeg]}\n" +
-		"    files:\n      - {role: vae, " + file("ae.safetensors") + "}\n      - {role: text_encoder, " + file("clip_l.safetensors") + "}\n" +
+		"    files:\n      - {role: vae, " + file("ae.safetensors") + "}\n      - {role: clip_l, " + file("clip_l.safetensors") + "}\n" +
 		"  - id: elsewhere\n    kind: image\n    runtime: nowhere\n" + artifact("elsewhere.safetensors") +
 		"    image: {sizes: [\"512x512\"], default_size: \"512x512\", steps: 4, formats: [png]}\n" +
 		"  - id: future\n    kind: video\n" + artifact("future.bin") +

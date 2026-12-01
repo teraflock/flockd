@@ -651,7 +651,7 @@ func (m *Manager) downloadSet(ctx context.Context, set artifactSet, entry *cache
 	var done int64
 	for i, f := range set.Files {
 		dest := filepath.Join(set.Dir, f.Name)
-		if !m.haveVerified(dest, f) {
+		if !m.haveVerified(dest, f) && !m.linkShared(set.ID, f, dest) {
 			if err := m.download(ctx, set.ID, f, dest, done, total); err != nil {
 				return err
 			}
@@ -670,6 +670,48 @@ func (m *Manager) downloadSet(ctx context.Context, set artifactSet, entry *cache
 		m.setProgress(set.ID, done, total)
 	}
 	return nil
+}
+
+// linkShared makes dest a hard link to a file another model on this node
+// already holds, when that file is the very one f pins (the same sha256,
+// verified when its model was downloaded). Two image models can share a
+// multi-gigabyte text encoder; the second one then costs no download and
+// no disk. Each model still has the file under its own directory, so
+// removing either leaves the other whole. Both entries count its bytes:
+// the disk budget errs towards keeping room. false = nothing to share (or
+// the filesystem will not link): the file is downloaded as usual.
+func (m *Manager) linkShared(id string, f artifactFile, dest string) bool {
+	if !isRealSHA(f.SHA256) {
+		return false
+	}
+	var src string
+	m.mu.Lock()
+	for _, e := range m.state.Entries {
+		if e.ID == id || e.State != StateReady {
+			continue
+		}
+		for _, have := range m.entryFiles(e) {
+			if have.SHA256 == f.SHA256 {
+				src = have.Path
+			}
+		}
+	}
+	m.mu.Unlock()
+	if src == "" {
+		return false
+	}
+	fi, err := os.Stat(src)
+	if err != nil || fi.IsDir() || (f.SizeBytes > 0 && fi.Size() != f.SizeBytes) {
+		return false
+	}
+	_ = os.Remove(dest) // a wrong or partial file from an earlier attempt
+	if err := os.Link(src, dest); err != nil {
+		m.Log.Debug("could not share a file between models; downloading it", "model", id, "file", f.Name, "err", err)
+		return false
+	}
+	m.rememberVerified(dest)
+	m.Log.Info("model file shared with a model already on disk", "model", id, "file", f.Name, "size_mb", fi.Size()/1024/1024)
+	return true
 }
 
 // haveVerified reports whether dest already holds f: the expected size and,

@@ -1,0 +1,446 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	rt "github.com/teraflock/flockd/internal/runtime"
+)
+
+// The sdcpp family, run for real against the fake media server, which
+// speaks sd-server's job API and takes sd-server's flags: the command
+// line, the key, the warm-up, the job protocol and the cancel are the
+// descriptor's own, not a test double's.
+
+// sdcppFamily is the registered descriptor, started as the fake, polling
+// fast. env sets the fake's knobs.
+func sdcppFamily(t *testing.T, env ...string) Descriptor {
+	t.Helper()
+	d, ok := Lookup("sdcpp")
+	if !ok {
+		t.Fatal("no sdcpp family")
+	}
+	jobs := *d.Image.Jobs
+	jobs.PollInterval = 20 * time.Millisecond
+	d.Image.Jobs = &jobs
+	d.StartTimeout = 30 * time.Second
+	d.Env = func(Launch) []string { return append([]string{"FLOCKD_FAKE_MEDIA_SERVER=1"}, env...) }
+	return d
+}
+
+// kleinModel is shaped like the first real image models: a diffusion GGUF,
+// a VAE and an LLM text encoder.
+func kleinModel(t *testing.T) rt.ModelSpec {
+	f := writeFiles(t, "flux-2-klein-4b-Q4_0.gguf", "flux2-vae.safetensors", "Qwen3-4B-Q4_K_M.gguf")
+	return rt.ModelSpec{
+		ID: "flux.2-klein-4b-q4_0", Runtime: "sdcpp", Path: f["flux-2-klein-4b-Q4_0.gguf"],
+		Files: []rt.ModelFile{{Role: RoleVAE, Path: f["flux2-vae.safetensors"]}, {Role: RoleLLM, Path: f["Qwen3-4B-Q4_K_M.gguf"]}},
+		Image: &rt.ImageModel{Sizes: []string{"640x480", "64x64", "128x128"}, DefaultSize: "640x480", Steps: 4, Guidance: 1, Formats: []string{"png", "jpeg"}},
+	}
+}
+
+func flagValue(args []string, flag string) (string, bool) {
+	at := slices.Index(args, flag)
+	if at < 0 || at+1 >= len(args) {
+		return "", false
+	}
+	return args[at+1], true
+}
+
+func TestSdcppEndToEnd(t *testing.T) {
+	m := kleinModel(t)
+	inst := load(t, fakeAdapter(t, sdcppFamily(t, "FAKE_MEDIA_IMAGE_DELAY=240ms", "FAKE_MEDIA_LAZY_LOAD=150ms")), m)
+
+	// The command line: a split model by role, loopback, a key of its
+	// own, flash attention pinned, and no global steps or cfg scale.
+	st := stats(t, inst)
+	for flag, want := range map[string]string{
+		"--diffusion-model": m.Path, "--vae": m.FilePath(RoleVAE), "--llm": m.FilePath(RoleLLM),
+		"--listen-ip": "127.0.0.1", "--flash-attn": "on",
+	} {
+		if got, ok := flagValue(st.Args, flag); !ok || got != want {
+			t.Errorf("args %v: %s = %q, want %q", st.Args, flag, got, want)
+		}
+	}
+	if key, ok := flagValue(st.Args, "--api-key"); !ok || len(key) < 32 {
+		t.Errorf("no per-process api key on the command line: %v", st.Args)
+	}
+	for _, never := range []string{"-m", "--steps", "--cfg-scale"} {
+		if slices.Contains(st.Args, never) {
+			t.Errorf("args carry %s: %v", never, st.Args)
+		}
+	}
+	// Loading ended with the weights in memory: the warm-up generation,
+	// the smallest the model allows, has run.
+	if !st.Loaded || len(st.Jobs) != 1 {
+		t.Fatalf("after Load: loaded=%v, %d jobs; want the warm-up to have run", st.Loaded, len(st.Jobs))
+	}
+	if w := st.Jobs[0]; w["width"] != 64.0 || w["height"] != 64.0 || w["sample_params"].(map[string]any)["sample_steps"] != 1.0 {
+		t.Errorf("warm-up job %v, want the smallest size and one step", w)
+	}
+	if st.Unauthorized != 0 {
+		t.Errorf("%d requests went out without the key", st.Unauthorized)
+	}
+
+	stream, err := inst.Complete(context.Background(), picture("a lighthouse at dusk", 640, 480, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var progress []int
+	var data []byte
+	var usage *rt.Usage
+	var first *rt.MediaPiece
+	for {
+		c, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Err != "" {
+			t.Fatal(c.Err)
+		}
+		if p := c.Media; p != nil {
+			if len(p.Data) == 0 {
+				progress = append(progress, p.ProgressPermille)
+			} else {
+				if first == nil {
+					first = p
+				}
+				data = append(data, p.Data...)
+			}
+		}
+		if c.Done {
+			usage = c.Usage
+			break
+		}
+	}
+	_ = stream.Close()
+	if !bytes.Equal(data, fakePNG(640, 480)) {
+		t.Fatal("the image differs from what the runtime made")
+	}
+	if first.MIME != "image/png" || first.Info.Width != 640 || first.Info.Height != 480 || usage.OutputImages != 1 || usage.OutputPixels != 640*480 {
+		t.Errorf("mime %q info %+v usage %+v", first.MIME, first.Info, usage)
+	}
+	// The runtime's own progress: it moves through the sampling steps and
+	// never goes back.
+	if len(progress) < 2 || !slices.IsSorted(progress) || progress[len(progress)-1] <= 100 || progress[len(progress)-1] > 1000 {
+		t.Errorf("progress = %v, want the runtime's steps, rising", progress)
+	}
+
+	// The job as submitted: every setting in the body, per request.
+	st = stats(t, inst)
+	job := st.Jobs[len(st.Jobs)-1]
+	sample, _ := job["sample_params"].(map[string]any)
+	guidance, _ := sample["guidance"].(map[string]any)
+	for key, want := range map[string]any{
+		"prompt": "a lighthouse at dusk", "negative_prompt": "blurry", "width": 640.0, "height": 480.0, "seed": 7.0,
+		"batch_count": 1.0, "output_format": "png", "embed_image_metadata": false, "preview": "none",
+	} {
+		if job[key] != want {
+			t.Errorf("job body: %s = %v, want %v", key, job[key], want)
+		}
+	}
+	if sample["sample_steps"] != 4.0 || guidance["txt_cfg"] != 1.0 {
+		t.Errorf("sample_params %v", sample)
+	}
+	if st.Unauthorized != 0 || st.ImageStarted != 0 {
+		t.Errorf("unauthorized %d, OpenAI-route generations %d: want neither", st.Unauthorized, st.ImageStarted)
+	}
+}
+
+// A single-file model is passed with -m and nothing else.
+func TestSdcppSingleFileModel(t *testing.T) {
+	f := writeFiles(t, "sd15.safetensors")
+	m := rt.ModelSpec{ID: "sd15", Runtime: "sdcpp", Path: f["sd15.safetensors"],
+		Image: &rt.ImageModel{Sizes: []string{"64x64"}, DefaultSize: "64x64", Steps: 2, Guidance: 7, Formats: []string{"png"}}}
+	inst := load(t, fakeAdapter(t, sdcppFamily(t)), m)
+	args := stats(t, inst).Args
+	if got, ok := flagValue(args, "-m"); !ok || got != m.Path || slices.Contains(args, "--diffusion-model") {
+		t.Errorf("args %v, want -m %s", args, m.Path)
+	}
+	if _, err := drain(t, inst, picture("x", 64, 64, "png")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Only .gguf and .safetensors reach the runtime (its loader would also
+// take pickle files, which run code), and only roles it has a slot for.
+func TestSdcppRefusesFilesItMustNotLoad(t *testing.T) {
+	d, _ := Lookup("sdcpp")
+	launch := func(main string, files ...rt.ModelFile) Launch {
+		return Launch{Model: rt.ModelSpec{Path: main, Files: files, Image: &rt.ImageModel{}}, Host: "127.0.0.1", Port: 1, APIKey: "k"}
+	}
+	for name, l := range map[string]Launch{
+		"a pickle checkpoint": launch("/m/model.ckpt"),
+		"a pickle vae":        launch("/m/model.gguf", rt.ModelFile{Role: RoleVAE, Path: "/m/vae.pt"}),
+		"an onnx file":        launch("/m/model.onnx"),
+	} {
+		if _, err := d.Args(l); err == nil || !strings.Contains(err.Error(), ".gguf or .safetensors") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if _, err := d.Args(launch("/m/model.gguf", rt.ModelFile{Role: "voices", Path: "/m/voices.safetensors"})); err == nil || !strings.Contains(err.Error(), `"voices"`) {
+		t.Errorf("a role sdcpp has no slot for: err = %v", err)
+	}
+	args, err := d.Args(launch("/m/MODEL.GGUF",
+		rt.ModelFile{Role: RoleClipL, Path: "/m/clip_l.safetensors"}, rt.ModelFile{Role: RoleClipG, Path: "/m/clip_g.safetensors"},
+		rt.ModelFile{Role: RoleT5XXL, Path: "/m/t5xxl.gguf"}, rt.ModelFile{Role: RoleVAE, Path: "/m/ae.safetensors"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for flag, want := range map[string]string{"--clip_l": "/m/clip_l.safetensors", "--clip_g": "/m/clip_g.safetensors", "--t5xxl": "/m/t5xxl.gguf", "--vae": "/m/ae.safetensors", "--diffusion-model": "/m/MODEL.GGUF"} {
+		if got, _ := flagValue(args, flag); got != want {
+			t.Errorf("%s = %q, want %q (args %v)", flag, got, want, args)
+		}
+	}
+}
+
+// Cancelling a request cancels its job at the runtime, through the job
+// API: the generation stops there at once, whether the caller closed the
+// stream or its context ended, and the server keeps running.
+func TestSdcppCancelCancelsTheJob(t *testing.T) {
+	inst := load(t, fakeAdapter(t, sdcppFamily(t)), kleinModel(t))
+	for n, cancelBy := range []func(context.CancelFunc, rt.TokenStream){
+		func(_ context.CancelFunc, s rt.TokenStream) { _ = s.Close() },
+		func(cancel context.CancelFunc, _ rt.TokenStream) { cancel() },
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		stream, err := inst.Complete(ctx, picture("slow", 640, 480, "png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// It is generating, and says so.
+		if c, err := stream.Recv(); err != nil || c.Media == nil || len(c.Media.Data) != 0 {
+			t.Fatalf("want a progress piece from a running job, got %+v, %v", c, err)
+		}
+		cancelBy(cancel, stream)
+		waitFor(t, "the job to be cancelled at the runtime", func() bool { return stats(t, inst).JobsCancelled == n+1 })
+		waitFor(t, "the instance to be idle", func() bool {
+			st, _ := inst.Health(context.Background())
+			return st.QueueDepth == 0
+		})
+		cancel()
+		_ = stream.Close()
+	}
+	st := stats(t, inst)
+	if st.JobsCompleted != 1 || inst.sup.Restarts() != 0 { // the warm-up only
+		t.Errorf("completed %d jobs, restarted %d times; want the cancelled jobs stopped and the server left alone", st.JobsCompleted, inst.sup.Restarts())
+	}
+	// And the next request is served: the runtime's one slot is free.
+	if _, err := drain(t, inst, picture("a boat", 64, 64, "png")); err != nil {
+		t.Fatalf("after the cancels: %v", err)
+	}
+}
+
+// A deadline cancels the job like any other end of the request.
+func TestSdcppDeadlineCancelsTheJob(t *testing.T) {
+	inst := load(t, fakeAdapter(t, sdcppFamily(t)), kleinModel(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	stream, err := inst.Complete(ctx, picture("slow", 640, 480, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for {
+		if _, err := stream.Recv(); err != nil {
+			break
+		}
+	}
+	waitFor(t, "the job to be cancelled at the runtime", func() bool { return stats(t, inst).JobsCancelled == 1 })
+}
+
+func TestSdcppFailuresAndRefusals(t *testing.T) {
+	inst := load(t, fakeAdapter(t, sdcppFamily(t)), kleinModel(t))
+	for name, tc := range map[string]struct {
+		prompt  string
+		invalid bool
+		message string
+	}{
+		"validation at submit": {"refuse", true, "width and height must be multiples of 16"},
+		"queue full":           {"busy", false, "queue is full"},
+		"generation failed":    {"boom", false, "out of memory while decoding"},
+		"a snapped size":       {"wrong-size", false, "produced a 8x8 image"},
+	} {
+		_, err := drain(t, inst, picture(tc.prompt, 64, 64, "png"))
+		if err == nil || rt.IsInvalidInput(err) != tc.invalid || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("%s: err = %v (invalid input %v), want %q with invalid input %v", name, err, rt.IsInvalidInput(err), tc.message, tc.invalid)
+		}
+	}
+	if _, err := drain(t, inst, picture("refuse", 64, 64, "png")); err == nil || err.Error() != "width and height must be multiples of 16" {
+		t.Errorf("the runtime's validation message = %v", err)
+	}
+	// JPEG asked of a runtime that answered PNG is converted, as ever.
+	if res, err := drain(t, inst, picture("a boat", 64, 64, "jpeg")); err != nil || res.MIME != "image/jpeg" || !bytes.HasPrefix(res.Data, []byte{0xff, 0xd8}) {
+		t.Errorf("jpeg: %v, mime %q", err, res.MIME)
+	}
+}
+
+// The runtime works on one generation at a time, so the adapter sends it
+// one at a time: the second request waits here, alive, and both finish.
+func TestSdcppOneGenerationAtATime(t *testing.T) {
+	inst := load(t, fakeAdapter(t, sdcppFamily(t, "FAKE_MEDIA_IMAGE_DELAY=200ms")), kleinModel(t))
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for n := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[n] = drain(t, inst, picture("a boat", 64, 64, "png"))
+		}()
+	}
+	wg.Wait()
+	for n, err := range errs {
+		if err != nil {
+			t.Errorf("request %d: %v", n, err)
+		}
+	}
+	st := stats(t, inst)
+	if st.MaxGenerating != 1 || st.JobsCompleted != 4 { // the warm-up and the three
+		t.Errorf("most jobs generating at once: %d (want 1); completed %d (want 4)", st.MaxGenerating, st.JobsCompleted)
+	}
+}
+
+// sd-server's job states, as the adapter reads them.
+func TestSdcppJobState(t *testing.T) {
+	state := func(raw string) JobState {
+		t.Helper()
+		st, err := sdState([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		return st
+	}
+	last := -1
+	for _, raw := range []string{
+		`{"status":"queued","queue_position":1,"progress":{"stage":"waiting"}}`,
+		`{"status":"generating","progress":{"stage":"preparing"}}`,
+		`{"status":"generating","progress":{"stage":"conditioning"}}`,
+		`{"status":"generating","progress":{"stage":"sampling","completed":0,"total":4,"unit":"step"}}`,
+		`{"status":"generating","progress":{"stage":"sampling","completed":2,"total":4}}`,
+		`{"status":"generating","progress":{"stage":"sampling","completed":4,"total":4}}`,
+		`{"status":"generating","progress":{"stage":"vae_decode"}}`,
+		`{"status":"generating","progress":{"stage":"encoding"}}`,
+	} {
+		st := state(raw)
+		if st.Status != JobRunning || st.Permille < last || st.Permille > 1000 {
+			t.Errorf("%s: %+v after %d", raw, st, last)
+		}
+		last = st.Permille
+	}
+	if st := state(`{"status":"generating","progress":{"stage":"sampling","completed":2,"total":4}}`); st.Permille != 500 {
+		t.Errorf("half the steps = %d permille, want 500", st.Permille)
+	}
+	// A finished job: the image, and nothing of the generation_info that
+	// names files on this machine.
+	done := state(`{"status":"completed","result":{"output_format":"png","images":[{"index":0,"b64_json":"aGVsbG8=","generation_info":"/Users/op/models/flux.gguf"}]}}`)
+	if done.Status != JobDone || done.Image != "aGVsbG8=" || strings.Contains(done.Error+done.Image, "/Users") {
+		t.Errorf("completed: %+v", done)
+	}
+	if st := state(`{"status":"failed","error":{"code":"generation_failed","message":"out of memory"}}`); st.Status != JobFailed || st.Error != "out of memory" {
+		t.Errorf("failed: %+v", st)
+	}
+	if st := state(`{"status":"cancelled"}`); st.Status != JobCancelled {
+		t.Errorf("cancelled: %+v", st)
+	}
+	for _, bad := range []string{`{"status":"completed","result":{"images":[]}}`, `{"status":"paused"}`, `not json`} {
+		if _, err := sdState([]byte(bad)); err == nil {
+			t.Errorf("%s: read as a state", bad)
+		}
+	}
+}
+
+// Every request carries the key of the process the adapter started, the
+// health probe included; a server that does not know the key (another
+// process on the port) is not healthy.
+func TestBearerKeyOnEveryRequest(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]string{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.Method+" "+r.URL.Path] = r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer right-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.URL.Path == "/sdcpp/v1/img_gen":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"id":"j1","status":"queued"}`))
+		case r.URL.Path == "/sdcpp/v1/jobs/j1":
+			_, _ = w.Write([]byte(`{"status":"generating","progress":{"stage":"sampling","completed":1,"total":4}}`))
+		default:
+			_, _ = w.Write([]byte("ok"))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	d := sdcppFamily(t)
+	ours := direct(srv.URL, d, kleinModel(t))
+	ours.apiKey = "right-key"
+	if st, _ := ours.Health(context.Background()); !st.Healthy {
+		t.Error("our own server is not healthy")
+	}
+	stream, err := ours.Complete(context.Background(), picture("a boat", 64, 64, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := stream.Recv(); err != nil || c.Media == nil || c.Media.ProgressPermille != 300 {
+		t.Fatalf("first chunk %+v, %v; want the job's progress", c, err)
+	}
+	_ = stream.Close()
+	waitFor(t, "the cancel call", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		_, ok := seen["POST /sdcpp/v1/jobs/j1/cancel"]
+		return ok
+	})
+	mu.Lock()
+	for _, call := range []string{"GET /", "POST /sdcpp/v1/img_gen", "GET /sdcpp/v1/jobs/j1", "POST /sdcpp/v1/jobs/j1/cancel"} {
+		if seen[call] != "Bearer right-key" {
+			t.Errorf("%s went out with Authorization %q", call, seen[call])
+		}
+	}
+	mu.Unlock()
+
+	theirs := direct(srv.URL, d, kleinModel(t))
+	theirs.apiKey = "another-process-key"
+	if st, _ := theirs.Health(context.Background()); st.Healthy {
+		t.Error("a server that answers 401 to our key passes for our child")
+	}
+}
+
+// Shutting an instance down cancels the job in flight at the runtime
+// before the process is terminated: the server has no signal handlers.
+func TestSdcppShutdownCancelsTheJobFirst(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "cancelled")
+	inst := load(t, fakeAdapter(t, sdcppFamily(t, "FAKE_MEDIA_CANCEL_LOG="+log)), kleinModel(t))
+	slow, err := inst.Complete(context.Background(), picture("slow", 640, 480, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	waitFor(t, "the job to be submitted", func() bool { return len(stats(t, inst).Jobs) == 2 })
+	if err := inst.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil || strings.TrimSpace(string(raw)) != "job-2" {
+		t.Fatalf("cancel log %q, %v: the job was not cancelled before the server was stopped", raw, err)
+	}
+	if resp, err := http.Get(inst.baseURL + "/debug/stats"); err == nil {
+		_ = resp.Body.Close()
+		t.Error("the server still answers after Shutdown")
+	}
+}

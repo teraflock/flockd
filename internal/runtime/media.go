@@ -59,7 +59,7 @@ type ImageModel struct {
 }
 
 // ModelFile is one further file of a model, with the role the runtime
-// uses it for ("voices"; "vae", "text_encoder", "text_encoder_2", "llm").
+// uses it for ("voices"; "vae", "llm", "clip_l", "clip_g", "t5xxl").
 type ModelFile struct {
 	Role string
 	Path string
