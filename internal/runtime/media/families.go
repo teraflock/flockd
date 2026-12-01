@@ -31,10 +31,10 @@ import (
 //
 // There is no speech family here. The speech spike ruled out the first
 // candidate (Kokoros' `koko openai`: a GPL-3 component linked in, noise
-// with HTTP 200 on bad input, an upstream that is winding down), and the
-// likely runtime is llama.cpp itself, whose adapter serves a speech
-// model's POST /v1/audio/speech (internal/runtime/llamacpp/speech.go).
-// Should another speech server be chosen after all, it is a Descriptor
+// with HTTP 200 on bad input, an upstream that is winding down); speech
+// runs under llama.cpp itself, whose adapter serves a speech model's
+// POST /v1/audio/speech (internal/runtime/llamacpp/speech.go).
+// Should another speech server be wanted after all, it is a Descriptor
 // with Kinds {rt.KindSpeech}: the synchronous speech call is implemented
 // and tested (speech.go, the "fake" family of the tests).
 

@@ -312,12 +312,41 @@ The same keys as environment variables:
 |---|---|---|---|
 | `sdcpp` | image generation | stable-diffusion.cpp's `sd-server` | run against the real server (tag master-1163-0915ceb, Metal) with a smoke-test model, alone and through a local mesh; the unit tests use a fake that reproduces its behaviour |
 
-There is no separate speech family. Speech models are expected to run
-under llama.cpp (upstream `llama-server` answers `POST /v1/audio/speech`):
-the daemon's llama.cpp adapter has that path, **provisionally**. Until the
-minimum llama.cpp build that serves speech is known and set in the daemon,
-a speech model is declined on every published build and can only be tried
-with your own binary (`runtime.llama_server_path`).
+### Speech under llama.cpp
+
+There is no separate speech family: a speech model names no `runtime` and
+is served by llama.cpp's own `llama-server` (`POST /v1/audio/speech`), run
+against the real server (tag b12887, Metal) with Kokoro-82M, alone and
+through a local mesh.
+
+- **Build.** Speech needs llama.cpp **b12494 or newer**. On an older
+  runtime build a speech model is declined with that reason (and a mesh
+  placement for it is refused before anything is downloaded); your own
+  binary (`runtime.llama_server_path`) is taken at its word.
+- **Files.** The model is two GGUFs: the model itself and a second one
+  with the decoder and every voice, which the catalog lists as the
+  model's `mmproj`. After the server reports healthy the daemon asks it
+  whether it can speak (`GET /v1/models`, output modalities); a server
+  that loaded the model as text only is a failed load.
+- **Formats.** `wav` and `pcm`, 16-bit mono at the model's sample rate
+  (24 kHz for Kokoro). The WAV header is written by the daemon, with the
+  real sizes.
+- **Long text.** `llama-server` returns the audio all at once and cannot
+  be stopped mid-request, so the daemon cuts the text into segments of at
+  most 300 characters at sentence ends (never inside a word; not after
+  an abbreviation such as "Dr." or inside a number such as "3.5"; the
+  rule is at the top of `internal/runtime/segment.go`), asks for one
+  segment at a time and joins the audio. `pcm` reaches the client segment
+  by segment; `wav` when the last one is done, with progress meanwhile. A
+  cancelled request stops before its next segment. A join is heard as a
+  pause about 0.3 s longer than the model's own between two sentences.
+- **Same request, same audio.** Every segment is asked for with one
+  fixed seed (the model's noise is random otherwise), so a request
+  repeated on any node of the same build returns the same bytes.
+- **Limits.** Input of 1 to 4,096 characters that is not all white space,
+  speed 0.25 to 4.0, a voice the catalog lists: anything else is refused
+  before it reaches the runtime. Text with nothing in it to pronounce is
+  `422 invalid_input`.
 
 What enabling a family does:
 

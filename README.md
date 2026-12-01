@@ -172,8 +172,9 @@ and cannot be set. Closing the connection cancels the generation.
 Real image models do not run under llama.cpp: they need their own
 **runtime family** (stable-diffusion.cpp's server), enabled per node in
 the config; see [Runtime families](docs/config.md#runtime-families).
-Speech models are expected to run under llama.cpp itself; that path is in
-the daemon but still provisional.
+Speech models run under llama.cpp itself (`llama-server` from tag b12494
+serves Kokoro-82M); see
+[Speech under llama.cpp](docs/config.md#speech-under-llamacpp).
 
 To serve a **real model**,
 point the daemon at a llama-server binary and a model catalog:
