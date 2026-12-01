@@ -453,3 +453,31 @@ func TestModelsShareAFileTheyBothPin(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The catalog can change what a file is for without changing the file (a
+// text encoder first listed under the wrong role). The model on disk is
+// then brought in line: the runtime is handed the file under its new
+// role, and nothing is downloaded again.
+func TestMediaFileRoleFollowsTheCatalog(t *testing.T) {
+	blobs := map[string][]byte{}
+	srv := artifactServer(t, blobs)
+	spec := mediaFixture("flux", srv.URL, typesv1.ModelKind_MODEL_KIND_IMAGE, "flux.safetensors", map[string]string{"clip_l": "encoder.safetensors"}, blobs)
+	m, _ := NewManager(t.TempDir(), 0, quietLog())
+	a, err := m.EnsureArtifact(context.Background(), spec, OriginOperator)
+	if err != nil || len(a.Files) != 1 || a.Files[0].Role != "clip_l" {
+		t.Fatalf("first fetch: %+v, %v", a, err)
+	}
+	srv.Close() // anything fetched from here on fails
+
+	spec.Files[0].Role = "t5xxl"
+	b, err := m.EnsureArtifact(context.Background(), spec, OriginOperator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Files) != 1 || b.Files[0].Role != "t5xxl" || b.Files[0].Path != a.Files[0].Path || b.Path != a.Path {
+		t.Fatalf("after the catalog changed the role: %+v, want the same file as t5xxl", b)
+	}
+	if _, err := os.Stat(b.Files[0].Path); err != nil {
+		t.Fatal(err)
+	}
+}

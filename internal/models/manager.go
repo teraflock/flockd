@@ -497,7 +497,7 @@ func entryMatches(e *cacheEntry, set artifactSet) bool {
 	}
 	for i, f := range set.Files {
 		h := have[i]
-		if h.Name != f.Name || (h == e.Mmproj) != f.Mmproj {
+		if h.Name != f.Name || (h == e.Mmproj) != f.Mmproj || h.Role != f.Role {
 			return false
 		}
 		if isRealSHA(h.SHA256) && isRealSHA(f.SHA256) && h.SHA256 != f.SHA256 {

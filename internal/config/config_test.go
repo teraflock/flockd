@@ -423,6 +423,10 @@ func TestRuntimeFamilies(t *testing.T) {
 	if got := Default().Runtime.Families; len(got) != 0 {
 		t.Fatalf("no family is enabled by default, got %v", got)
 	}
+	// The mock's image takes long enough to watch its progress in a demo.
+	if got := Default().Runtime.MockImageDelay; got != 2*time.Second {
+		t.Errorf("default mock_image_delay = %s, want 2s", got)
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	body := `

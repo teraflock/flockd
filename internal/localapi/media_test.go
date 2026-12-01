@@ -673,7 +673,8 @@ func newMediaOpsServer(t *testing.T) (*httptest.Server, *modelops.Service) {
 	}
 	eng := engine.New(nil, nil, nil)
 	ops := &modelops.Service{Mgr: mgr, Eng: eng, Loader: rt.NewMockRuntime(0), Budget: rt.ResourceBudget{MaxConcurrent: 4}, Log: quietLog(), ManifestPath: catPath}
-	s := New(Deps{Engine: eng, Models: mgr, ModelOps: ops, DataDir: dir, Log: quietLog(), NodeID: "node-test", Version: "test", Token: testToken})
+	gov := governor.New(governor.Policy{Serve: "always"}, &governor.FakeIdleSource{}, &governor.FakePowerSource{}, nil, quietLog())
+	s := New(Deps{Engine: eng, Governor: gov, Models: mgr, ModelOps: ops, DataDir: dir, Log: quietLog(), NodeID: "node-test", Version: "test", Token: testToken})
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return srv, ops
@@ -770,8 +771,29 @@ func TestMediaModelOnDisk(t *testing.T) {
 		t.Errorf("loaded_mb = %v, want the declared 600", mb)
 	}
 
+	// A media model cannot be the default, by either way of choosing one:
+	// the loaded speech model, and the image model named in the settings.
+	resp := apiPost(t, srv, "/api/v1/models/kokoro-82m-fp32/default", "")
+	raw, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "is a speech model") {
+		t.Errorf("make a speech model the default: %d %s", resp.StatusCode, raw)
+	}
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/v1/limits", strings.NewReader(`{"serve_policy":"always","default_model":"flux.1-schnell-q4_0"}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "is an image model and cannot be the default") {
+		t.Errorf("default_model = an image model: %d %s", resp.StatusCode, raw)
+	}
+
 	// The catalog listing carries the same description.
-	resp := apiGet(t, srv, "/api/v1/catalog")
+	resp = apiGet(t, srv, "/api/v1/catalog")
 	defer resp.Body.Close()
 	var cat gen.CatalogList
 	if err := json.NewDecoder(resp.Body).Decode(&cat); err != nil {

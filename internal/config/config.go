@@ -313,6 +313,7 @@ func Default() Config {
 			ArtifactManifestURL: "https://teraflock-downloads.s3.amazonaws.com/runtimes/llamacpp/manifest.json",
 			RequireSignature:    true,
 			MockTokensPerSec:    120,
+			MockImageDelay:      2 * time.Second,
 			MaxContext:          16384,
 			MinContext:          8192,
 		},

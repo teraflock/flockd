@@ -600,7 +600,7 @@ func run() error {
 			defer cancel()
 			// Codes pasted into the API (desktop app, `--claim-code`) come
 			// from the claim page, which binds no PKCE challenge to them.
-			creds, err := enroll.Enroll(ectx, tunnelv1.NewTunnelServiceClient(conn), identity, code, "", hw, cfg.DataDir)
+			creds, err := enroll.Enroll(ectx, tunnelv1.NewTunnelServiceClient(conn), identity, code, "", capabilitySnapshot(hw), cfg.DataDir)
 			if err != nil {
 				return err
 			}
@@ -1019,7 +1019,7 @@ func standaloneEnroll(ctx context.Context, cfg config.Config, dialer tunnel.Dial
 	}
 	defer conn.Close()
 	creds, err := enroll.Enroll(ctx, tunnelv1.NewTunnelServiceClient(conn), identity, "standalone", "",
-		hw, filepath.Join(cfg.DataDir, "standalone"))
+		capabilitySnapshot(hw), filepath.Join(cfg.DataDir, "standalone"))
 	if err != nil {
 		return nil, fmt.Errorf("standalone enrollment: %w", err)
 	}
@@ -1072,7 +1072,7 @@ func ensureEnrolled(ctx context.Context, cfg config.Config, identity *enroll.Ide
 
 	enrollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	creds, err = enroll.Enroll(enrollCtx, tunnelv1.NewTunnelServiceClient(conn), identity, code, verifier, hw, cfg.DataDir)
+	creds, err = enroll.Enroll(enrollCtx, tunnelv1.NewTunnelServiceClient(conn), identity, code, verifier, capabilitySnapshot(hw), cfg.DataDir)
 	if err != nil {
 		// Keep the claim code: a coordinator that is merely unreachable
 		// should not cost the operator their code. A rejected code is
@@ -1123,7 +1123,7 @@ func rotateIfNeeded(ctx context.Context, cfg config.Config, identity *enroll.Ide
 	defer conn.Close()
 	rotateCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	fresh, err := enroll.RotateIfNeeded(rotateCtx, tunnelv1.NewTunnelServiceClient(conn), identity, creds, hw, cfg.DataDir)
+	fresh, err := enroll.RotateIfNeeded(rotateCtx, tunnelv1.NewTunnelServiceClient(conn), identity, creds, capabilitySnapshot(hw), cfg.DataDir)
 	if err != nil {
 		return fail("rpc", err)
 	}
