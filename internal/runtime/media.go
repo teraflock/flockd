@@ -395,7 +395,10 @@ func WAVFormat(header []byte) (byteRate, dataOffset int, ok bool) {
 		size := int(binary.LittleEndian.Uint32(header[off+4:]))
 		switch id {
 		case "fmt ":
-			if off+16 > len(header) {
+			// The byte rate is the four bytes at off+16: a header cut
+			// short of them (a chunk before fmt pushed it out of what
+			// the caller kept) says nothing.
+			if off+20 > len(header) {
 				return 0, 0, false
 			}
 			byteRate = int(binary.LittleEndian.Uint32(header[off+16:]))

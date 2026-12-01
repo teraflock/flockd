@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -580,5 +582,133 @@ func TestSdcppShutdownCancelsTheJobFirst(t *testing.T) {
 	if resp, err := http.Get(inst.baseURL + "/debug/stats"); err == nil {
 		_ = resp.Body.Close()
 		t.Error("the server still answers after Shutdown")
+	}
+}
+
+// What a file is called is not what it is: sd-server reads the content
+// and would unpickle a zip named model.safetensors. Only a GGUF magic or
+// a safetensors header gets a file past the node, and nothing is started
+// for anything else.
+func TestSdcppRefusesFilesByContent(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, content []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	st := func(headerLen uint64, rest string) []byte {
+		return append(binary.LittleEndian.AppendUint64(nil, headerLen), rest...)
+	}
+	good := write("good.gguf", modelBytes("good.gguf"))
+	for name, content := range map[string][]byte{
+		"a zip (a torch checkpoint)":         []byte("PK\x03\x04\x14\x00\x00\x00\x08\x00 archive/data.pkl"),
+		"a pickle":                           []byte("\x80\x02}q\x00(X\x0a\x00\x00\x00state_dict"),
+		"an empty file":                      nil,
+		"a header longer than the file":      st(1000, `{"a":1}`),
+		"a header that is not a JSON object": st(7, `[1,2,3]`),
+		"a header of absurd length":          st(1<<40, `{"a":1}`),
+		"text":                               []byte("this is not a model at all"),
+	} {
+		for _, ext := range []string{".safetensors", ".gguf"} {
+			bad := write("bad"+ext, content)
+			if err := sdVetFiles(rt.ModelSpec{Path: bad}); err == nil || !strings.Contains(err.Error(), "neither GGUF nor safetensors") {
+				t.Errorf("%s named bad%s as the model: err = %v", name, ext, err)
+			}
+			if err := sdVetFiles(rt.ModelSpec{Path: good, Files: []rt.ModelFile{{Role: RoleVAE, Path: bad}}}); err == nil {
+				t.Errorf("%s named bad%s as the vae was accepted", name, ext)
+			}
+		}
+	}
+	if err := sdVetFiles(rt.ModelSpec{Path: good, Files: []rt.ModelFile{{Role: RoleVAE, Path: write("ae.safetensors", modelBytes("ae.safetensors"))}}}); err != nil {
+		t.Errorf("a GGUF model with a safetensors vae: %v", err)
+	}
+	if err := sdVetFiles(rt.ModelSpec{Path: filepath.Join(dir, "missing.gguf")}); err == nil {
+		t.Error("a missing file was accepted")
+	}
+
+	// And the load itself refuses before the server is started.
+	a := fakeAdapter(t, sdcppFamily(t))
+	m := kleinModel(t)
+	if err := os.WriteFile(m.Files[0].Path, []byte("PK\x03\x04 a zip under an honest name"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Load(context.Background(), m, rt.ResourceBudget{}); err == nil || !strings.Contains(err.Error(), "neither GGUF nor safetensors") {
+		t.Errorf("load of a model with a zip among its files: err = %v", err)
+	}
+}
+
+// A request cancelled while its job is being submitted: the runtime has
+// the job, so the adapter must learn its name and cancel it there.
+func TestSdcppCancelDuringSubmitCancelsTheJob(t *testing.T) {
+	var submitted, cancelled atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /sdcpp/v1/img_gen", func(w http.ResponseWriter, _ *http.Request) {
+		submitted.Add(1) // the job exists from here on
+		time.Sleep(100 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"id":"job-1"}`))
+	})
+	mux.HandleFunc("GET /sdcpp/v1/jobs/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		status := "generating"
+		if cancelled.Load() > 0 {
+			status = "cancelled"
+		}
+		_, _ = w.Write([]byte(`{"status":"` + status + `","progress":{"stage":"sampling","completed":1,"total":20}}`))
+	})
+	mux.HandleFunc("POST /sdcpp/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") == "job-1" {
+			cancelled.Add(1)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	inst := direct(srv.URL, stableDiffusionCpp(), imageModel(t))
+	inst.sem = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := inst.Complete(ctx, picture("a boat", 64, 64, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for submitted.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	for {
+		if _, err := stream.Recv(); err != nil {
+			break
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for (cancelled.Load() == 0 || len(inst.sem) != 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cancelled.Load() != 1 || len(inst.sem) != 0 {
+		t.Errorf("cancel calls for the job: %d, slot still held: %v; want the job cancelled and the slot free", cancelled.Load(), len(inst.sem) != 0)
+	}
+}
+
+// The key file is kept where the adapter is told to: the daemon's own
+// directory, closed to others, and gone with the instance.
+func TestSdcppKeyFileLivesInTheKeyDir(t *testing.T) {
+	a := fakeAdapter(t, sdcppFamily(t))
+	a.KeyDir = filepath.Join(t.TempDir(), "run")
+	inst := load(t, a, kleinModel(t))
+	keyFile, ok := flagValue(stats(t, inst).Args, "--api-key-file")
+	if !ok || !strings.HasPrefix(keyFile, a.KeyDir+string(filepath.Separator)) {
+		t.Fatalf("--api-key-file %q is not under %s", keyFile, a.KeyDir)
+	}
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{a.KeyDir, filepath.Dir(keyFile)} {
+			if st, err := os.Stat(p); err != nil || st.Mode().Perm() != 0o700 {
+				t.Errorf("%s: %v, mode %v; want 0700", p, err, st.Mode().Perm())
+			}
+		}
+	}
+	_ = inst.Shutdown(context.Background())
+	if _, err := os.Stat(keyFile); !os.IsNotExist(err) {
+		t.Errorf("the key file outlived its instance: %v", err)
 	}
 }

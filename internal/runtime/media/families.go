@@ -1,11 +1,14 @@
 package media
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -43,6 +46,56 @@ func init() {
 // take pickle checkpoints (.ckpt, .pt), which run code when loaded: never.
 var sdModelFiles = []string{".gguf", ".safetensors"}
 
+// sdVetFiles refuses, by content, every file that is not GGUF or
+// safetensors. The name is not enough: sd-server decides what a file is
+// by reading it (GGUF magic, then a safetensors header, then any zip as
+// a torch checkpoint), so a pickle archive named model.safetensors would
+// be unpickled.
+func sdVetFiles(m rt.ModelSpec) error {
+	paths := []string{m.Path}
+	for _, f := range m.Files {
+		paths = append(paths, f.Path)
+	}
+	for _, p := range paths {
+		if err := sniffModelFile(p); err != nil {
+			return fmt.Errorf("%s: %w: sdcpp loads GGUF and safetensors only", filepath.Base(p), err)
+		}
+	}
+	return nil
+}
+
+// safetensorsHeaderMax bounds the JSON header of a safetensors file: the
+// format's own limit is 100 MB.
+const safetensorsHeaderMax = 100 << 20
+
+// sniffModelFile accepts a GGUF file (its magic) or a safetensors file
+// (eight bytes of little-endian header length that fits in the file,
+// then a JSON object) and nothing else.
+func sniffModelFile(path string) error {
+	f, err := os.Open(path) // #nosec G304 -- the model store's own file
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	var head [9]byte
+	n, _ := io.ReadFull(f, head[:])
+	if n >= 4 && string(head[:4]) == "GGUF" {
+		return nil
+	}
+	if n < 9 {
+		return errors.New("the file is neither GGUF nor safetensors")
+	}
+	headerLen := binary.LittleEndian.Uint64(head[:8])
+	if headerLen < 2 || headerLen > safetensorsHeaderMax || int64(headerLen) > st.Size()-8 || head[8] != '{' {
+		return errors.New("the file is neither GGUF nor safetensors")
+	}
+	return nil
+}
+
 // sdRoleFlags are sd-server's flags for the files of a split model, by
 // role: the roles are the runtime's own names for these slots.
 var sdRoleFlags = []struct{ role, flag string }{
@@ -66,6 +119,7 @@ func stableDiffusionCpp() Descriptor {
 		Family: "sdcpp",
 		Binary: "sd-server",
 		Kinds:  []rt.Kind{rt.KindImage},
+		Vet:    sdVetFiles,
 		Args: func(l Launch) ([]string, error) {
 			paths := []string{l.Model.Path}
 			for _, f := range l.Model.Files {

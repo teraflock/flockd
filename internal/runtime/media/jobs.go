@@ -41,8 +41,13 @@ func (i *instance) paintJob(ctx context.Context, req *rt.ImageRequest) rt.TokenS
 				rt.SendChunk(genCtx, ch, rt.MediaError(err))
 			}
 		}
+		// The submit is not tied to the request: cancelled while it is in
+		// flight, the runtime would have the job and the adapter would
+		// not know its name to cancel it. It is short either way.
 		path, body := jobs.Submit(i.spec, req)
-		status, raw, err := i.call(genCtx, http.MethodPost, path, body)
+		subCtx, subDone := context.WithTimeout(i.lifeCtx(), submitTimeout)
+		status, raw, err := i.call(subCtx, http.MethodPost, path, body)
+		subDone()
 		switch {
 		case err != nil:
 			fail(fmt.Errorf("%s: %s: %w", i.desc.Family, path, err))
@@ -148,6 +153,19 @@ func (i *instance) paintJob(ctx context.Context, req *rt.ImageRequest) rt.TokenS
 
 // firstPoll is how soon a job is first asked about.
 const firstPoll = 50 * time.Millisecond
+
+// submitTimeout bounds the submit of a job, which the runtime answers at
+// once: it only queues.
+const submitTimeout = 30 * time.Second
+
+// lifeCtx is the instance's own context: it ends at shutdown, not with
+// any one request.
+func (i *instance) lifeCtx() context.Context {
+	if i.life == nil {
+		return context.Background()
+	}
+	return i.life
+}
 
 // cancelSettle bounds the wait for a cancelled job to actually stop.
 const cancelSettle = 30 * time.Second

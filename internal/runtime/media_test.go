@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	_ "image/jpeg"
@@ -415,5 +416,54 @@ func TestFamilyOfAnInstance(t *testing.T) {
 	}
 	if got := FamilyOf(&mockInstance{}); got != FamilyMock {
 		t.Errorf("the mock: %q, want %q: it must never pass for llama.cpp", got, FamilyMock)
+	}
+}
+
+// junkWAV is a valid WAV whose first chunk is a 28-byte JUNK chunk: the
+// fmt chunk starts at offset 48, and its byte rate ends at offset 68.
+func junkWAV() []byte {
+	var b bytes.Buffer
+	le := func(v any) { _ = binary.Write(&b, binary.LittleEndian, v) }
+	b.WriteString("RIFF")
+	le(uint32(0))
+	b.WriteString("WAVEJUNK")
+	le(uint32(28))
+	b.Write(make([]byte, 28))
+	b.WriteString("fmt ")
+	le(uint32(16))
+	le(uint16(1))
+	le(uint16(1))
+	le(uint32(24000))
+	le(uint32(48000))
+	le(uint16(2))
+	le(uint16(16))
+	b.WriteString("data")
+	le(uint32(4800))
+	b.Write(make([]byte, 4800))
+	return b.Bytes()
+}
+
+// A header cut anywhere says "not readable", never reads past its end;
+// and a file with a chunk before fmt is still measured when relayed.
+func TestWAVFormatNeverReadsPastTheHeader(t *testing.T) {
+	wav := junkWAV()
+	for n := 0; n <= 100; n++ {
+		byteRate, off, ok := WAVFormat(wav[:n])
+		if want := n >= 80; ok != want || (ok && (byteRate != 48000 || off != 80)) {
+			t.Errorf("the first %d bytes: byte rate %d, data at %d, ok %v", n, byteRate, off, ok)
+		}
+	}
+	// A chunk size that points far past the header ends the walk.
+	huge := append([]byte(nil), wav[:64]...)
+	binary.LittleEndian.PutUint32(huge[16:], 0xFFFFFFFF)
+	if _, _, ok := WAVFormat(huge); ok {
+		t.Error("a chunk of 4 GiB in 64 bytes passed for a header")
+	}
+
+	ch := make(chan Chunk, 64)
+	usage, err := RelayAudio(context.Background(), ch, bytes.NewReader(wav), "audio/wav",
+		&SpeechRequest{Text: "hi", Voice: "v", Format: "wav", Speed: 1}, 24000)
+	if err != nil || usage.OutputAudioMS != 100 {
+		t.Errorf("a WAV with a chunk before fmt: %+v, %v; want 100 ms", usage, err)
 	}
 }

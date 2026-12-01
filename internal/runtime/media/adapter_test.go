@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	_ "image/jpeg"
@@ -77,11 +78,25 @@ func writeFiles(t *testing.T, names ...string) map[string]string {
 	out := map[string]string{}
 	for _, name := range names {
 		out[name] = filepath.Join(dir, name)
-		if err := os.WriteFile(out[name], []byte(name), 0o644); err != nil {
+		if err := os.WriteFile(out[name], modelBytes(name), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return out
+}
+
+// modelBytes is a file that is what its name says: a GGUF magic, a
+// safetensors header, or just the name for anything else.
+func modelBytes(name string) []byte {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".gguf":
+		return append([]byte("GGUF\x03\x00\x00\x00"), name...)
+	case ".safetensors":
+		header := `{"__metadata__":{"name":"` + name + `"}}`
+		out := binary.LittleEndian.AppendUint64(nil, uint64(len(header)))
+		return append(out, header...)
+	}
+	return []byte(name)
 }
 
 func speechModel(t *testing.T) rt.ModelSpec {

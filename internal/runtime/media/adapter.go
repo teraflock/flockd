@@ -33,6 +33,10 @@ type Adapter struct {
 	// Accels is the accelerator preference chain (hardware.AccelPreference).
 	Accels []string
 	Log    *slog.Logger
+	// KeyDir is where the per-load API key files are kept: a directory
+	// only this user can enter (the daemon's data dir). "" = the system's
+	// temporary directory, for tests.
+	KeyDir string
 	// ProgressInterval is how often a request with nothing to send yet
 	// reports progress; 0 = rt.MediaProgressInterval.
 	ProgressInterval time.Duration
@@ -148,12 +152,15 @@ func (a *Adapter) start(ctx context.Context, sel llamacpp.Selection, m rt.ModelS
 	}
 	launch := Launch{Model: m, Host: "127.0.0.1", Port: port, Accel: sel.Accel, Budget: res}
 	if a.Desc.BearerAuth {
-		if err := inst.makeKey(); err != nil {
+		if err := inst.makeKey(a.KeyDir); err != nil {
 			return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
 		}
 		launch.APIKey, launch.APIKeyFile = inst.apiKey, filepath.Join(inst.keyDir, keyFileName)
 	}
 	args, err := a.Desc.Args(launch)
+	if err == nil && a.Desc.Vet != nil {
+		err = a.Desc.Vet(m)
+	}
 	if err != nil {
 		inst.dropKey()
 		return nil, fmt.Errorf("%s: %s: %w", a.Desc.Family, m.ID, err)
@@ -184,12 +191,20 @@ const keyFileName = "api-key"
 
 // makeKey makes the instance's key and the file that hands it to the
 // server: in a directory of its own that only this user can enter.
-func (i *instance) makeKey() error {
+func (i *instance) makeKey(parent string) error {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
 		return fmt.Errorf("api key: %w", err)
 	}
-	dir, err := os.MkdirTemp("", "flockd-"+i.desc.Family+"-")
+	if parent != "" {
+		// The key lives as long as the instance (a restarted server reads
+		// it again): not in a shared temporary directory, where a cleaner
+		// may remove it and others can at least see that it exists.
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return fmt.Errorf("api key: %w", err)
+		}
+	}
+	dir, err := os.MkdirTemp(parent, "flockd-"+i.desc.Family+"-")
 	if err != nil {
 		return fmt.Errorf("api key: %w", err)
 	}

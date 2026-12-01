@@ -59,6 +59,10 @@ func AudioMIME(contentType, format string) string {
 // runtime writes it, so a runtime that streams is heard while it speaks,
 // and reports the usage of what it relayed: the characters of the text,
 // and the length of the audio where the format lets it be told.
+// wavHeadBytes is how much of a relayed file is kept to read a WAV header
+// from: room for the chunks some encoders put before "fmt " and "data".
+const wavHeadBytes = 4096
+
 func RelayAudio(ctx context.Context, ch chan<- Chunk, body io.Reader, contentType string, req *SpeechRequest, sampleRate int) (Usage, error) {
 	w := NewMediaWriter(ctx, ch, AudioMIME(contentType, req.Format), &MediaInfo{SampleRate: sampleRate})
 	var (
@@ -69,8 +73,8 @@ func RelayAudio(ctx context.Context, ch chan<- Chunk, body io.Reader, contentTyp
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
-			if len(head) < 64 {
-				head = append(head, buf[:min(n, 64-len(head))]...)
+			if len(head) < wavHeadBytes {
+				head = append(head, buf[:min(n, wavHeadBytes-len(head))]...)
 			}
 			if total += int64(n); total > MaxAudioBytes {
 				return Usage{}, fmt.Errorf("the runtime sent more than %d MiB of audio", MaxAudioBytes>>20)

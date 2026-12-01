@@ -113,6 +113,9 @@ type Descriptor struct {
 	// request made as one synchronous call. A family with an image job
 	// API (ImageQuirks.Jobs) cancels the job instead.
 	Cancel CancelMode
+	// Vet looks at the model's files before anything is started and
+	// refuses what the runtime must not be given. May be nil.
+	Vet func(rt.ModelSpec) error
 	// BearerAuth: the server is started with Launch.APIKey as its API key
 	// and every request, the health probe included, carries it as a
 	// bearer token. It is how the adapter knows it is talking to its own

@@ -90,6 +90,7 @@ func mediaAdapters(cfg config.Config, hw *typesv1.CapabilityProfile, signingKey 
 			},
 			Accels: hardware.AccelPreference(hw),
 			Log:    log,
+			KeyDir: filepath.Join(cfg.DataDir, "run"),
 		}
 	}
 	return out, nil
