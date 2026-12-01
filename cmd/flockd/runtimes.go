@@ -141,11 +141,11 @@ func advertiseFamilies[R familyResolver](ctx context.Context, hw *typesv1.Capabi
 					return
 				case <-time.After(backoff):
 				}
-				if err := resolve(name, familyRetryTimeout); err == nil {
+				err := resolve(name, familyRetryTimeout)
+				if err == nil {
 					return
-				} else {
-					log.Debug("runtime family still not resolved", "runtime", name, "err", err)
 				}
+				log.Debug("runtime family still not resolved", "runtime", name, "err", err)
 			}
 		}()
 	}

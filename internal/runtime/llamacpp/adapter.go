@@ -464,6 +464,22 @@ type instance struct {
 	// vision: the instance was started with its projector and takes
 	// image input (probeVision).
 	vision bool
+
+	// stopping is closed by Shutdown, once. A speech request is many
+	// requests to the server, one after another: it must not start its
+	// next one on a server that is being stopped.
+	stopOnce, shutOnce sync.Once
+	stopping           chan struct{}
+}
+
+// halted is closed when the instance is shutting down.
+func (i *instance) halted() <-chan struct{} {
+	i.stopOnce.Do(func() {
+		if i.stopping == nil {
+			i.stopping = make(chan struct{})
+		}
+	})
+	return i.stopping
 }
 
 // ImageInput implements rt.ImageInputter.
@@ -967,6 +983,10 @@ func (i *instance) Health(ctx context.Context) (rt.Stats, error) {
 }
 
 func (i *instance) Shutdown(ctx context.Context) error {
+	i.shutOnce.Do(func() {
+		i.halted()
+		close(i.stopping)
+	})
 	i.sup.Stop(ctx)
 	return nil
 }

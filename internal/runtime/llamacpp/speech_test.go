@@ -70,7 +70,7 @@ func fakeSamples(text, voice string, speed float64, seed string) []byte {
 	return out
 }
 
-func (f *fakeKokoro) fail(w http.ResponseWriter, status int, typ, msg string) {
+func kokoroFail(w http.ResponseWriter, status int, typ, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": status, "message": msg, "type": typ}})
@@ -115,19 +115,19 @@ func (f *fakeKokoro) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case input == "":
-		f.fail(w, 400, "invalid_request_error", `"input" must be a non-empty string`)
+		kokoroFail(w, 400, "invalid_request_error", `"input" must be a non-empty string`)
 		return
 	case !slices.Contains(f.voices, voice):
-		f.fail(w, 400, "invalid_request_error", fmt.Sprintf(`unknown voice %q, see "voices" in GET /props`, voice))
+		kokoroFail(w, 400, "invalid_request_error", fmt.Sprintf(`unknown voice %q, see "voices" in GET /props`, voice))
 		return
 	case format != "" && format != "wav" && format != "pcm":
-		f.fail(w, 400, "invalid_request_error", "Only 'wav' and 'pcm' response_format are supported for speech")
+		kokoroFail(w, 400, "invalid_request_error", "Only 'wav' and 'pcm' response_format are supported for speech")
 		return
 	case speed <= 0:
-		f.fail(w, 400, "invalid_request_error", `invalid TTS input: the model may not support "speed", "loudness", "cfg_scale" or "flow_steps", see the server log`)
+		kokoroFail(w, 400, "invalid_request_error", `invalid TTS input: the model may not support "speed", "loudness", "cfg_scale" or "flow_steps", see the server log`)
 		return
 	case strings.IndexFunc(input, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) < 0 && strings.TrimSpace(input) != "":
-		f.fail(w, 500, "server_error", "failed to process TTS prompt")
+		kokoroFail(w, 500, "server_error", "failed to process TTS prompt")
 		return
 	}
 
@@ -341,6 +341,33 @@ func TestSpeechStopsBetweenSegments(t *testing.T) {
 	time.Sleep(time.Duration(total) * 100 * time.Millisecond) // long enough for every segment, had they been asked for
 	if n := len(fake.seen()); n > 2 || n >= total {
 		t.Errorf("the server was asked for %d of %d segments after the request was cancelled during the second", n, total)
+	}
+}
+
+// Unloading the model (or stopping the daemon) ends a speech request
+// before its next segment: a server that has been told to stop is not
+// handed the rest of the text piece by piece.
+func TestSpeechStopsWhenTheInstanceShutsDown(t *testing.T) {
+	fake := newFakeKokoro()
+	fake.perSegment = 80 * time.Millisecond
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	text := paragraph()
+	total := len(rt.SplitSpeech(text))
+	inst := speechInstance(srv.URL)
+	stream, err := inst.Complete(context.Background(), speechRequest(text, "af_heart", "wav"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond) // the first segment is with the server
+	_ = inst.Shutdown(context.Background())
+	_, err = rt.DrainMedia(stream)
+	if err == nil || !strings.Contains(err.Error(), "being unloaded") {
+		t.Errorf("a request cut short by the unload: err = %v", err)
+	}
+	time.Sleep(time.Duration(total) * 100 * time.Millisecond)
+	if n := len(fake.seen()); n != 1 {
+		t.Errorf("the server was asked for %d of %d segments; want only the one in flight when it was stopped", n, total)
 	}
 }
 

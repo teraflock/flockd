@@ -1,6 +1,7 @@
 package assign
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -262,8 +263,10 @@ func TestEvictionOnlyTouchesMeshPlacedModels(t *testing.T) {
 }
 
 func TestBudgetDeclinesWithoutEvictingOperatorModels(t *testing.T) {
-	big := make([]byte, 3*1024*1024)
-	h := newHarness(t, 4, map[string][]byte{"mine": big, "theirs": big}) // 4 MB budget
+	// Two different files: the same bytes under two ids are one file on
+	// disk (a hard link), which costs no room and is not declined.
+	big, other := make([]byte, 3*1024*1024), bytes.Repeat([]byte{1}, 3*1024*1024)
+	h := newHarness(t, 4, map[string][]byte{"mine": big, "theirs": other}) // 4 MB budget
 	if err := h.ops.Load(context.Background(), "mine"); err != nil {
 		t.Fatal(err)
 	}
@@ -509,8 +512,8 @@ func TestStageFollowsAssignConsentRules(t *testing.T) {
 	}
 
 	// The disk budget applies and never evicts the operator's models.
-	big := make([]byte, 3*1024*1024)
-	h2 := newHarness(t, 4, map[string][]byte{"mine": big, "theirs": big})
+	big, other := make([]byte, 3*1024*1024), bytes.Repeat([]byte{1}, 3*1024*1024)
+	h2 := newHarness(t, 4, map[string][]byte{"mine": big, "theirs": other})
 	if err := h2.ops.Load(context.Background(), "mine"); err != nil {
 		t.Fatal(err)
 	}

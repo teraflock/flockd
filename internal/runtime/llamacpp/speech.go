@@ -37,7 +37,8 @@ import (
 // So the node does the rest: it cuts the text into short segments in one
 // fixed way (rt.SplitSpeech), asks for each as raw samples with a fixed
 // seed, and joins them. That is what gives progress (segments done) and
-// cancellation (between segments), keeps the same request the same audio,
+// cancellation (between segments; an unload or a shutdown likewise stops
+// the request before its next segment), keeps the same request the same audio,
 // and lets the node write the container itself.
 
 // MinSpeechTag is the first upstream llama.cpp build tag that serves
@@ -221,6 +222,7 @@ func (i *instance) speak(ctx context.Context, req *rt.SpeechRequest) (rt.TokenSt
 	sampleRate := i.spec.Speech.SampleRate
 	genCtx, cancel := context.WithCancel(ctx)
 	ch := make(chan rt.Chunk, 8)
+	halted := i.halted()
 	go func() {
 		defer close(ch)
 		fail := func(err error) {
@@ -236,6 +238,14 @@ func (i *instance) speak(ctx context.Context, req *rt.SpeechRequest) (rt.TokenSt
 		for n, segment := range segments {
 			if genCtx.Err() != nil {
 				return
+			}
+			select {
+			case <-halted:
+				// The server is being stopped: it finishes the segment
+				// it has and is not given another.
+				fail(errors.New("llamacpp: the model is being unloaded"))
+				return
+			default:
 			}
 			pcm, err := i.speakSegment(genCtx, segment, req)
 			if err != nil {
