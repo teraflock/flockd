@@ -52,6 +52,7 @@ type Coordinator struct {
 	pending     map[string]chan *tunnelv1.TokenChunk
 	pendingEmb  map[string]chan *tunnelv1.EmbeddingResult
 	pendingDec  map[string]chan *tunnelv1.DecisionResult
+	pendingMed  map[string]chan *tunnelv1.MediaChunk
 	pendingCh   map[string]chan *tunnelv1.ChallengeResponse
 	// lastVerifier is the pkce_verifier of the most recent Enroll, so tests
 	// can check the daemon forwards it (the fake does not validate it).
@@ -101,6 +102,7 @@ func New() (*Coordinator, error) {
 		pending:    map[string]chan *tunnelv1.TokenChunk{},
 		pendingEmb: map[string]chan *tunnelv1.EmbeddingResult{},
 		pendingDec: map[string]chan *tunnelv1.DecisionResult{},
+		pendingMed: map[string]chan *tunnelv1.MediaChunk{},
 		pendingCh:  map[string]chan *tunnelv1.ChallengeResponse{},
 		acks:       map[string]chan *tunnelv1.DispatchAck{},
 		sessionUp:  make(chan struct{}),
@@ -275,6 +277,15 @@ func (c *Coordinator) handleNodeMessage(msg *tunnelv1.NodeMessage) {
 			ch <- m.DecisionResult
 			close(ch)
 			delete(c.pendingDec, m.DecisionResult.GetRequestId())
+		}
+	case *tunnelv1.NodeMessage_MediaChunk:
+		if ch, ok := c.pendingMed[m.MediaChunk.GetRequestId()]; ok {
+			ch <- m.MediaChunk
+			// The last message of a media answer: done, or an error.
+			if m.MediaChunk.GetDone() || m.MediaChunk.GetError() != "" {
+				close(ch)
+				delete(c.pendingMed, m.MediaChunk.GetRequestId())
+			}
 		}
 	case *tunnelv1.NodeMessage_ChallengeResponse:
 		if ch, ok := c.pendingCh[m.ChallengeResponse.GetChallengeId()]; ok {
@@ -498,6 +509,62 @@ func (c *Coordinator) DispatchDecision(modelID string, input *typesv1.DecisionIn
 		return nil, err
 	}
 	return ch, nil
+}
+
+// MediaOpts describes a media dispatch: exactly one of Speech and Image.
+type MediaOpts struct {
+	ModelID  string
+	Speech   *typesv1.SpeechInput // kind=SPEECH
+	Image    *typesv1.ImageInput  // kind=IMAGE
+	Deadline time.Time
+	// Tamper, when set, edits the dispatch after it was signed
+	// (adversarial tests).
+	Tamper func(*tunnelv1.DispatchRequest)
+}
+
+// DispatchMedia drives a kind=SPEECH or kind=IMAGE request: a signed
+// dispatch carrying the input, answered by MediaChunks. The channel is
+// closed after the last one (done, or an error).
+func (c *Coordinator) DispatchMedia(opts MediaOpts) (string, <-chan *tunnelv1.DispatchAck, <-chan *tunnelv1.MediaChunk, error) {
+	sess, err := c.sessionOrErr()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	c.mu.Lock()
+	c.reqSeq++
+	id := fmt.Sprintf("req-%d", c.reqSeq)
+	// Room for a whole file in 256 KiB pieces plus its progress chunks:
+	// the node's messages are handled under the coordinator's lock, so a
+	// full channel would stall the session.
+	chunks := make(chan *tunnelv1.MediaChunk, 4096)
+	acks := make(chan *tunnelv1.DispatchAck, 1)
+	c.pendingMed[id] = chunks
+	c.acks[id] = acks
+	c.mu.Unlock()
+
+	d := &tunnelv1.DispatchRequest{
+		RequestId: id,
+		ModelId:   opts.ModelID,
+		Kind:      typesv1.RequestKind_REQUEST_KIND_SPEECH,
+		Speech:    opts.Speech,
+		Image:     opts.Image,
+	}
+	if opts.Image != nil {
+		d.Kind = typesv1.RequestKind_REQUEST_KIND_IMAGE
+	}
+	if !opts.Deadline.IsZero() {
+		d.Deadline = timestamppb.New(opts.Deadline)
+	}
+	if err := tunnel.SignDispatch(c.signPriv, d); err != nil {
+		return "", nil, nil, err
+	}
+	if opts.Tamper != nil {
+		opts.Tamper(d)
+	}
+	if err := sess.send(&tunnelv1.CoordinatorMessage{Msg: &tunnelv1.CoordinatorMessage_Dispatch{Dispatch: d}}); err != nil {
+		return "", nil, nil, err
+	}
+	return id, acks, chunks, nil
 }
 
 // ChallengeDecision sends a decision fingerprint probe (Challenge.decision)

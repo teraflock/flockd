@@ -82,6 +82,13 @@ type Options struct {
 	// with ConfigUpdate.max_concurrent_requests, never raise it. 0 = no cap.
 	MaxConcurrent int
 
+	// MediaProgressInterval is how long a speech or image dispatch that
+	// has sent no data may stay silent before the node says it is still
+	// working. The contract is a progress chunk at least every 10 seconds
+	// (proto design note 2026-11-30-media-output); 0 is
+	// rt.MediaProgressInterval, half of that.
+	MediaProgressInterval time.Duration
+
 	HeartbeatInterval time.Duration
 	ReconnectMin      time.Duration
 	ReconnectMax      time.Duration
@@ -168,6 +175,9 @@ func NewClient(o Options) (*Client, error) {
 	}
 	if o.HeartbeatInterval <= 0 {
 		o.HeartbeatInterval = 5 * time.Second
+	}
+	if o.MediaProgressInterval <= 0 {
+		o.MediaProgressInterval = rt.MediaProgressInterval
 	}
 	if o.ReconnectMin <= 0 {
 		o.ReconnectMin = time.Second
@@ -580,6 +590,10 @@ func (c *Client) runDispatch(ctx context.Context, ss *sessionStream, d *tunnelv1
 		c.runDecision(ctx, ss, req)
 		return
 	}
+	if req.Kind == rt.KindSpeech || req.Kind == rt.KindImage {
+		c.runMedia(ctx, ss, req)
+		return
+	}
 
 	stream, err := c.o.Engine.Complete(ctx, req)
 	if err != nil {
@@ -771,6 +785,12 @@ func toRuntimeRequest(d *tunnelv1.DispatchRequest) rt.CompletionRequest {
 	case typesv1.RequestKind_REQUEST_KIND_DECISION:
 		req.Kind = rt.KindDecision
 		req.Decision = decisionInputFromProto(d.GetDecision())
+	case typesv1.RequestKind_REQUEST_KIND_SPEECH:
+		req.Kind = rt.KindSpeech
+		req.Speech = speechFromProto(d.GetSpeech())
+	case typesv1.RequestKind_REQUEST_KIND_IMAGE:
+		req.Kind = rt.KindImage
+		req.Image = imageFromProto(d.GetImage())
 	default:
 		req.Kind = rt.KindChat
 		for _, m := range d.GetMessages() {
