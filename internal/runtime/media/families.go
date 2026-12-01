@@ -76,13 +76,14 @@ func stableDiffusionCpp() Descriptor {
 			}
 			args := []string{
 				// Loopback only, on the port the daemon chose, and with a
-				// key of this process's own: the server reports success
-				// and exits 0 when it cannot bind, and two of them can
-				// share a port, so the key (BearerAuth) is how the
-				// adapter knows who answers.
+				// key of this load's own: the server reports success and
+				// exits 0 when it cannot bind, and two of them can share
+				// a port, so the key (BearerAuth) is how the adapter
+				// knows who answers. From a file: --api-key would show
+				// it to every user of the machine in the process list.
 				"--listen-ip", l.Host,
 				"--listen-port", strconv.Itoa(l.Port),
-				"--api-key", l.APIKey,
+				"--api-key-file", l.APIKeyFile,
 				// The default ("auto") times both attention paths at
 				// start-up and keeps the faster, so two starts of the
 				// same build can produce different images for one seed.
@@ -111,9 +112,10 @@ func stableDiffusionCpp() Descriptor {
 			}
 			return args, nil
 		},
-		// There is no /health; GET / answers 200 once the server listens
-		// (and 401 to anyone without this process's key).
-		HealthPath: "/",
+		// There is no /health, and GET / answers 200 to anybody, key or
+		// not. The capabilities route asks for the key: 200 from this
+		// load's own server, 401 from any other that has the port.
+		HealthPath: "/sdcpp/v1/capabilities",
 		BearerAuth: true,
 		// The weights are read on the first request, not at start-up, so
 		// "listening" is not "loaded": one tiny generation makes the load
@@ -191,8 +193,14 @@ func sdStarted(raw []byte) (string, error) {
 
 // sdStagePermille is how far along a job is when it enters a stage. The
 // sampling stage, where the time goes, covers 100 to 900 by its steps.
+// A stage that is not here (the server adds them) reads as 0, and the
+// adapter never reports less than it already has. Seen on the real
+// server: a one-step job goes waiting, (loading on the first job),
+// preparing, vae_decode, encoding and never shows sampling; a job of
+// several steps shows sampling from its first finished step.
 var sdStagePermille = map[string]int{
-	"waiting": 0, "preparing": 20, "conditioning": 60, "sampling": 100, "vae_decode": 900, "encoding": 960,
+	"queued": 0, "waiting": 0, "loading": 10, "preparing": 20, "conditioning": 60,
+	"sampling": 100, "vae_decode": 900, "encoding": 960,
 }
 
 // sdState reads GET /sdcpp/v1/jobs/{id}. Only the image is taken from a

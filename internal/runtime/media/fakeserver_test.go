@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -86,6 +87,7 @@ func runFakeMediaServer(args []string) {
 	fs.StringVar(host, "listen-ip", "127.0.0.1", "")
 	fs.IntVar(port, "listen-port", 0, "")
 	apiKey := fs.String("api-key", "", "")
+	apiKeyFile := fs.String("api-key-file", "", "")
 	_ = fs.String("flash-attn", "", "")
 	llm := fs.String("llm", "", "")
 	clipL := fs.String("clip_l", "", "")
@@ -99,6 +101,37 @@ func runFakeMediaServer(args []string) {
 	}
 	lazyLoad, _ := time.ParseDuration(os.Getenv("FAKE_MEDIA_LAZY_LOAD"))
 	cancelLog := os.Getenv("FAKE_MEDIA_CANCEL_LOG")
+	// A running job that is cancelled stops at its next checkpoint, not
+	// at once: this is how long that takes here.
+	cancelLag := 120 * time.Millisecond
+	if *apiKeyFile != "" {
+		raw, err := os.ReadFile(*apiKeyFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fake-media: cannot read the api key file:", err)
+			os.Exit(2)
+		}
+		*apiKey = strings.TrimSpace(string(raw))
+	}
+	// Every start leaves a line, so a test can count them.
+	if path := os.Getenv("FAKE_MEDIA_START_LOG"); path != "" {
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			fmt.Fprintln(f, *port)
+			_ = f.Close()
+		}
+	}
+	// The real server, when it cannot bind its port, says it is listening
+	// and exits 0. The first start does that when asked to.
+	if marker := os.Getenv("FAKE_MEDIA_FAIL_FIRST"); marker != "" {
+		if _, err := os.Stat(marker); err != nil {
+			_ = os.WriteFile(marker, []byte("failed once\n"), 0o644)
+			fmt.Printf("[I] listening on: http://%s:%d\n", *host, *port)
+			os.Exit(0)
+		}
+	}
+	// Another process on the port: it has a key, and it is not ours.
+	if os.Getenv("FAKE_MEDIA_WRONG_KEY") != "" {
+		*apiKey = "the-key-of-another-process"
+	}
 
 	// A runtime refuses to start without its files, and says so on stderr.
 	for role, path := range map[string]string{"model": *model, "voices": *voices, "vae": *vae, "encoder": *encoder,
@@ -127,6 +160,9 @@ func runFakeMediaServer(args []string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"status":"ok"}`)) })
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("listening")) })
+	mux.HandleFunc("GET /sdcpp/v1/capabilities", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"current_mode":"img_gen"}`))
+	})
 
 	// ---- the job API, as sd-server has it ----
 	type job struct {
@@ -146,9 +182,18 @@ func runFakeMediaServer(args []string) {
 		oneAtATime sync.Mutex
 	)
 	mux.HandleFunc("POST /sdcpp/v1/img_gen", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
 		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(raw, &req); err != nil {
 			fail(w, http.StatusBadRequest, `{"error":"bad json"}`)
+			return
+		}
+		// The seed is a signed 64-bit integer: anything else is refused.
+		var typed struct {
+			Seed *int64 `json:"seed"`
+		}
+		if json.Unmarshal(raw, &typed) != nil {
+			fail(w, http.StatusBadRequest, `{"error":"invalid generation parameters"}`)
 			return
 		}
 		prompt, _ := req["prompt"].(string)
@@ -175,6 +220,9 @@ func runFakeMediaServer(args []string) {
 		jobs[id] = j
 		stats.Jobs = append(stats.Jobs, req)
 		first := !stats.Loaded
+		if first {
+			j.stage = "waiting"
+		}
 		openJobs++
 		stats.MaxOpenJobs = max(stats.MaxOpenJobs, openJobs)
 		mu.Unlock()
@@ -190,11 +238,18 @@ func runFakeMediaServer(args []string) {
 				f()
 				mu.Unlock()
 			}
+			// A cancel is noticed at the next checkpoint: the job is still
+			// "generating" for a moment after it was asked to stop.
 			wait := func(d time.Duration) bool {
 				select {
 				case <-time.After(d):
 					return true
 				case <-j.cancel:
+					time.Sleep(cancelLag)
+					set(func() {
+						j.status = "cancelled"
+						stats.JobsCancelled++
+					})
 					return false
 				}
 			}
@@ -202,11 +257,14 @@ func runFakeMediaServer(args []string) {
 			defer oneAtATime.Unlock()
 			select {
 			case <-j.cancel:
-				return // cancelled while queued
+				return // cancelled while queued: already marked
 			default:
 			}
 			set(func() {
 				j.status, j.stage = "generating", "preparing"
+				if first {
+					j.stage = "loading"
+				}
 				generating++
 				stats.MaxGenerating = max(stats.MaxGenerating, generating)
 			})
@@ -216,7 +274,7 @@ func runFakeMediaServer(args []string) {
 				return
 			}
 			set(func() { stats.Loaded = true })
-			set(func() { j.stage = "sampling" })
+			set(func() { j.stage = "preparing" })
 			// A prompt that starts with "slow" is a generation that will
 			// not finish within any test.
 			delay := *imageDelay
@@ -227,7 +285,11 @@ func runFakeMediaServer(args []string) {
 				if !wait(delay / time.Duration(steps)) {
 					return
 				}
-				set(func() { j.completed = n })
+				// Sampling shows from the first finished step on; a
+				// one-step job goes straight to decoding.
+				if n < steps {
+					set(func() { j.stage, j.completed = "sampling", n })
+				}
 			}
 			set(func() { j.stage = "vae_decode" })
 			if strings.HasPrefix(prompt, "boom") {
@@ -256,8 +318,12 @@ func runFakeMediaServer(args []string) {
 			fail(w, http.StatusNotFound, `{"error":"no such job"}`)
 			return
 		}
-		out := map[string]any{"id": r.PathValue("id"), "status": j.status,
-			"progress": map[string]any{"stage": j.stage, "completed": j.completed, "total": j.step, "unit": "step"}}
+		// Counts are null outside the stages that count something.
+		progress := map[string]any{"stage": j.stage, "detail": "", "completed": nil, "total": nil, "unit": nil}
+		if j.stage == "sampling" {
+			progress["completed"], progress["total"], progress["unit"] = j.completed, j.step, "steps"
+		}
+		out := map[string]any{"id": r.PathValue("id"), "status": j.status, "progress": progress}
 		if j.status == "completed" {
 			// generation_info is what the real server adds: paths on this machine.
 			out["result"] = map[string]any{"output_format": "png", "images": []map[string]any{
@@ -277,9 +343,13 @@ func runFakeMediaServer(args []string) {
 			return
 		}
 		if !j.cancelled && j.status != "completed" && j.status != "failed" {
-			j.cancelled, j.status = true, "cancelled"
+			j.cancelled = true
+			if j.status == "queued" {
+				// Not started: gone at once.
+				j.status = "cancelled"
+				stats.JobsCancelled++
+			}
 			close(j.cancel)
-			stats.JobsCancelled++
 			if cancelLog != "" {
 				f, err := os.OpenFile(cancelLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 				if err == nil {
@@ -288,7 +358,7 @@ func runFakeMediaServer(args []string) {
 				}
 			}
 		}
-		_, _ = w.Write([]byte(`{"status":"cancelled"}`))
+		fmt.Fprintf(w, `{"cancel_requested":true,"status":%q}`, j.status)
 	})
 	mux.HandleFunc("GET /debug/stats", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
@@ -409,11 +479,13 @@ func runFakeMediaServer(args []string) {
 	handler := http.Handler(mux)
 	if *apiKey != "" {
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !strings.HasPrefix(r.URL.Path, "/debug/") && r.Header.Get("Authorization") != "Bearer "+*apiKey {
+			// As on the real server, the front page answers anybody.
+			open := r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/debug/")
+			if !open && r.Header.Get("Authorization") != "Bearer "+*apiKey {
 				mu.Lock()
 				stats.Unauthorized++
 				mu.Unlock()
-				fail(w, http.StatusUnauthorized, `{"error":"invalid api key"}`)
+				fail(w, http.StatusUnauthorized, `{"error":{"code":401,"message":"Invalid API Key","type":"authentication_error"}}`)
 				return
 			}
 			mux.ServeHTTP(w, r)

@@ -62,12 +62,17 @@ type Supervisor struct {
 	// starting says why on stderr, and that is what a failed load reports.
 	tail outputTail
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	guard   *childGuard // ties every child's lifetime to ours (Windows job object)
+	mu    sync.Mutex
+	cmd   *exec.Cmd
+	guard *childGuard // ties every child's lifetime to ours (Windows job object)
+	// exited is closed when the current child has exited, and exitErr is
+	// then what Wait returned. One goroutine per child waits for it, so
+	// a start can see its child die instead of polling a dead port until
+	// the timeout.
+	exited  chan struct{}
+	exitErr error
 	stopped bool
-	// supervised: the run loop owns cmd.Wait. Until then (a child that
-	// never became healthy) Stop reaps the child itself.
+	// supervised: the run loop is running, and closes done when it ends.
 	supervised bool
 	done       chan struct{} // closed when the run loop exits
 	// halt is closed by Stop: it ends the loop's backoff sleep and its
@@ -152,6 +157,17 @@ func (s *Supervisor) spawn() error {
 		return fmt.Errorf("%s: start %s: %w", s.prefix, s.name, err)
 	}
 	s.cmd = cmd
+	exited := make(chan struct{})
+	s.exited, s.exitErr = exited, nil
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		if s.exited == exited {
+			s.exitErr = err
+		}
+		s.mu.Unlock()
+		close(exited)
+	}()
 	// One guard per supervisor, created on first spawn and closed by
 	// Stop(); a respawned child joins the same job. Failure is a warning:
 	// the guard is a safety net for daemon crashes, not the stop path.
@@ -174,17 +190,18 @@ func (s *Supervisor) superviseLoop() {
 	backoff := s.backoffMin
 	for {
 		s.mu.Lock()
-		cmd, stopped := s.cmd, s.stopped
+		cmd, exited, stopped := s.cmd, s.exited, s.stopped
 		s.mu.Unlock()
 		if stopped || cmd == nil {
 			return
 		}
 
 		started := time.Now()
-		err := cmd.Wait()
+		<-exited
 
 		s.mu.Lock()
 		stopped = s.stopped
+		err := s.exitErr
 		s.mu.Unlock()
 		if stopped {
 			return
@@ -214,9 +231,18 @@ func (s *Supervisor) superviseLoop() {
 
 func (s *Supervisor) waitHealthy(ctx context.Context, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	s.mu.Lock()
+	exited := s.exited
+	s.mu.Unlock()
 	for {
-		if err := s.healthyFn(ctx); err == nil {
+		err := s.healthyFn(ctx)
+		if err == nil {
 			return nil
+		}
+		// A check that says waiting cannot help ends the wait.
+		var fatal *FatalError
+		if errors.As(err, &fatal) {
+			return fatal.Err
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("health check timed out after %s", timeout)
@@ -226,10 +252,50 @@ func (s *Supervisor) waitHealthy(ctx context.Context, timeout time.Duration) err
 			return ctx.Err()
 		case <-s.halt:
 			return errStopped
+		case <-exited:
+			// The child is gone: no port will ever answer. (A server
+			// that cannot bind its port may say so and exit 0.)
+			s.mu.Lock()
+			exitErr := s.exitErr
+			s.mu.Unlock()
+			return &ExitedError{Err: exitErr}
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
+
+// ErrExited is why a start failed when the child exited before it was
+// healthy. Test with errors.Is; the error itself is an *ExitedError.
+var ErrExited = errors.New("it exited")
+
+// ExitedError is a child that exited before it was healthy. Err is what
+// Wait returned: nil for a child that exited with status 0, as a server
+// does that could not bind its port and did not think it worth an error.
+type ExitedError struct{ Err error }
+
+func (e *ExitedError) Error() string {
+	if e.Err == nil {
+		return "it exited with status 0"
+	}
+	return "it exited: " + e.Err.Error()
+}
+
+// Is makes errors.Is(err, ErrExited) true.
+func (*ExitedError) Is(target error) bool { return target == ErrExited }
+
+// Clean reports an exit with status 0.
+func (e *ExitedError) Clean() bool { return e.Err == nil }
+
+// FatalError, returned by a health check, ends the wait for a healthy
+// child at once: the check knows that waiting cannot help (the port is
+// answered by another process).
+type FatalError struct{ Err error }
+
+func (e *FatalError) Error() string { return e.Err.Error() }
+func (e *FatalError) Unwrap() error { return e.Err }
+
+// Fatal wraps err as a FatalError.
+func Fatal(err error) error { return &FatalError{Err: err} }
 
 // CheckHealth is the default health check: GET URL/health answers 200.
 func (s *Supervisor) CheckHealth(ctx context.Context) error {
@@ -293,17 +359,13 @@ func (s *Supervisor) Stop(ctx context.Context) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	// With a run loop, wait for the loop to end; without one (a child that
+	// never became healthy), for the child itself.
 	exited := s.done
 	if !supervised {
-		// No run loop to reap the child (it never became healthy): wait
-		// for it here, or a child that is already dead costs the whole
-		// grace period.
-		reaped := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(reaped)
-		}()
-		exited = reaped
+		s.mu.Lock()
+		exited = s.exited
+		s.mu.Unlock()
 	}
 	_ = terminate(cmd)
 	killTimer := time.AfterFunc(5*time.Second, func() { _ = cmd.Process.Kill() })

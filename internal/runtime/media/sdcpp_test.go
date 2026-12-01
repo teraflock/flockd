@@ -3,10 +3,12 @@ package media
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -71,10 +73,32 @@ func TestSdcppEndToEnd(t *testing.T) {
 			t.Errorf("args %v: %s = %q, want %q", st.Args, flag, got, want)
 		}
 	}
-	if key, ok := flagValue(st.Args, "--api-key"); !ok || len(key) < 32 {
-		t.Errorf("no per-process api key on the command line: %v", st.Args)
+	// The key reaches the server in a file only this user can read, never
+	// on the command line, where `ps` shows it to everybody.
+	keyFile, ok := flagValue(st.Args, "--api-key-file")
+	if !ok {
+		t.Fatalf("no --api-key-file on the command line: %v", st.Args)
 	}
-	for _, never := range []string{"-m", "--steps", "--cfg-scale"} {
+	key, err := os.ReadFile(keyFile)
+	if err != nil || len(strings.TrimSpace(string(key))) < 32 || slices.Contains(st.Args, strings.TrimSpace(string(key))) {
+		t.Errorf("key file %s: %d bytes, %v; the key must be in the file and not in the arguments", keyFile, len(key), err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, _ := os.Stat(keyFile)
+		di, _ := os.Stat(filepath.Dir(keyFile))
+		if fi.Mode().Perm() != 0o600 || di.Mode().Perm() != 0o700 {
+			t.Errorf("key file mode %v in a directory of mode %v, want 0600 in 0700", fi.Mode().Perm(), di.Mode().Perm())
+		}
+	}
+	t.Cleanup(func() {
+		// Registered after load's own cleanup, so it runs first: shut the
+		// instance down here and see the key file go with it.
+		_ = inst.Shutdown(context.Background())
+		if _, err := os.Stat(filepath.Dir(keyFile)); !os.IsNotExist(err) {
+			t.Errorf("the key file's directory outlives the instance: %v", err)
+		}
+	})
+	for _, never := range []string{"-m", "--api-key", "--steps", "--cfg-scale"} {
 		if slices.Contains(st.Args, never) {
 			t.Errorf("args carry %s: %v", never, st.Args)
 		}
@@ -91,7 +115,7 @@ func TestSdcppEndToEnd(t *testing.T) {
 		t.Errorf("%d requests went out without the key", st.Unauthorized)
 	}
 
-	stream, err := inst.Complete(context.Background(), picture("a lighthouse at dusk", 640, 480, "png"))
+	stream, err := inst.Complete(context.Background(), picture("a lighthouse at dusk, four steps", 640, 480, "png"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +165,7 @@ func TestSdcppEndToEnd(t *testing.T) {
 	sample, _ := job["sample_params"].(map[string]any)
 	guidance, _ := sample["guidance"].(map[string]any)
 	for key, want := range map[string]any{
-		"prompt": "a lighthouse at dusk", "negative_prompt": "blurry", "width": 640.0, "height": 480.0, "seed": 7.0,
+		"prompt": "a lighthouse at dusk, four steps", "negative_prompt": "blurry", "width": 640.0, "height": 480.0, "seed": 7.0,
 		"batch_count": 1.0, "output_format": "png", "embed_image_metadata": false, "preview": "none",
 	} {
 		if job[key] != want {
@@ -234,9 +258,84 @@ func TestSdcppCancelCancelsTheJob(t *testing.T) {
 	if st.JobsCompleted != 1 || inst.sup.Restarts() != 0 { // the warm-up only
 		t.Errorf("completed %d jobs, restarted %d times; want the cancelled jobs stopped and the server left alone", st.JobsCompleted, inst.sup.Restarts())
 	}
-	// And the next request is served: the runtime's one slot is free.
+
+	// A cancelled job is still generating at the runtime until its next
+	// checkpoint. A request that follows at once is not sent until the
+	// cancelled one has really stopped: the runtime never holds two.
+	stream, err := inst.Complete(context.Background(), picture("slow", 640, 480, "png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := stream.Recv(); err != nil || c.Media == nil {
+		t.Fatalf("no sign of life from the job: %+v, %v", c, err)
+	}
+	_ = stream.Close()
 	if _, err := drain(t, inst, picture("a boat", 64, 64, "png")); err != nil {
-		t.Fatalf("after the cancels: %v", err)
+		t.Fatalf("the request after a cancel: %v", err)
+	}
+	if st := stats(t, inst); st.MaxOpenJobs != 1 || st.JobsCancelled != 3 {
+		t.Errorf("most jobs at the runtime at once: %d (want 1), cancelled %d (want 3)", st.MaxOpenJobs, st.JobsCancelled)
+	}
+}
+
+// A job is asked about soon after it is submitted, not one whole poll
+// interval later: an image that takes a moment comes back in a moment,
+// at the family's own (one second) interval.
+func TestSdcppFastJobIsNotHeldByThePollInterval(t *testing.T) {
+	d := sdcppFamily(t)
+	real, _ := Lookup("sdcpp")
+	d.Image.Jobs = real.Image.Jobs // the family's own interval, not the tests' short one
+	inst := load(t, fakeAdapter(t, d), kleinModel(t))
+	start := time.Now()
+	if _, err := drain(t, inst, picture("a boat", 64, 64, "png")); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Errorf("an instant job took %s with a %s poll interval", took, time.Second)
+	}
+}
+
+// The runtime's port is somebody else's: it answers, and it does not
+// know this load's key. The load fails within moments, on every port it
+// tries, instead of waiting out the start timeout; and the front page,
+// which answers anybody, fools nobody.
+func TestSdcppForeignServerOnThePortFailsFast(t *testing.T) {
+	starts := filepath.Join(t.TempDir(), "starts")
+	d := sdcppFamily(t, "FAKE_MEDIA_WRONG_KEY=1", "FAKE_MEDIA_START_LOG="+starts)
+	d.StartTimeout = time.Minute
+	began := time.Now()
+	_, err := fakeAdapter(t, d).Load(context.Background(), kleinModel(t), rt.ResourceBudget{})
+	if err == nil || !strings.Contains(err.Error(), "another process answers on the runtime's port") {
+		t.Fatalf("err = %v", err)
+	}
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("the load took %s to notice", took)
+	}
+	if raw, _ := os.ReadFile(starts); strings.Count(string(raw), "\n") != startAttempts {
+		t.Errorf("the server was started %d times, want %d (a fresh port each time)", strings.Count(string(raw), "\n"), startAttempts)
+	}
+}
+
+// The real server, when it cannot bind its port, prints that it is
+// listening and exits 0. The load notices the exit at once and starts
+// the server again on another port.
+func TestSdcppQuietBindFailureIsRetried(t *testing.T) {
+	dir := t.TempDir()
+	starts := filepath.Join(dir, "starts")
+	d := sdcppFamily(t, "FAKE_MEDIA_FAIL_FIRST="+filepath.Join(dir, "failed"), "FAKE_MEDIA_START_LOG="+starts)
+	d.StartTimeout = time.Minute
+	began := time.Now()
+	inst := load(t, fakeAdapter(t, d), kleinModel(t))
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("the load took %s", took)
+	}
+	raw, _ := os.ReadFile(starts)
+	ports := strings.Fields(string(raw))
+	if len(ports) != 2 || ports[0] == ports[1] {
+		t.Errorf("starts on ports %v, want two starts on two ports", ports)
+	}
+	if _, err := drain(t, inst, picture("a boat", 64, 64, "png")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -277,6 +376,13 @@ func TestSdcppFailuresAndRefusals(t *testing.T) {
 	}
 	if _, err := drain(t, inst, picture("refuse", 64, 64, "png")); err == nil || err.Error() != "width and height must be multiples of 16" {
 		t.Errorf("the runtime's validation message = %v", err)
+	}
+	// The server's seed is a signed 64-bit integer: a larger one is its
+	// 400, the input's fault.
+	big := picture("a boat", 64, 64, "png")
+	big.Image.Seed = 1 << 63
+	if _, err := drain(t, inst, big); !rt.IsInvalidInput(err) || err.Error() != "invalid generation parameters" {
+		t.Errorf("seed 2^63: err = %v, want the server's refusal as invalid input", err)
 	}
 	// JPEG asked of a runtime that answered PNG is converted, as ever.
 	if res, err := drain(t, inst, picture("a boat", 64, 64, "jpeg")); err != nil || res.MIME != "image/jpeg" || !bytes.HasPrefix(res.Data, []byte{0xff, 0xd8}) {
@@ -323,14 +429,16 @@ func TestSdcppJobState(t *testing.T) {
 	}
 	last := -1
 	for _, raw := range []string{
-		`{"status":"queued","queue_position":1,"progress":{"stage":"waiting"}}`,
-		`{"status":"generating","progress":{"stage":"preparing"}}`,
+		`{"status":"queued","queue_position":1,"progress":{"stage":"queued","completed":null,"total":null,"unit":null}}`,
+		`{"status":"generating","progress":{"stage":"waiting","detail":"","completed":null,"total":null,"unit":null}}`,
+		`{"status":"generating","progress":{"stage":"loading","detail":"","completed":null,"total":null,"unit":null}}`,
+		`{"status":"generating","progress":{"stage":"preparing","completed":null,"total":null}}`,
 		`{"status":"generating","progress":{"stage":"conditioning"}}`,
 		`{"status":"generating","progress":{"stage":"sampling","completed":0,"total":4,"unit":"step"}}`,
 		`{"status":"generating","progress":{"stage":"sampling","completed":2,"total":4}}`,
 		`{"status":"generating","progress":{"stage":"sampling","completed":4,"total":4}}`,
 		`{"status":"generating","progress":{"stage":"vae_decode"}}`,
-		`{"status":"generating","progress":{"stage":"encoding"}}`,
+		`{"status":"generating","progress":{"stage":"encoding","detail":"image","completed":0,"total":1,"unit":"images"}}`,
 	} {
 		st := state(raw)
 		if st.Status != JobRunning || st.Permille < last || st.Permille > 1000 {
@@ -350,7 +458,11 @@ func TestSdcppJobState(t *testing.T) {
 	if st := state(`{"status":"failed","error":{"code":"generation_failed","message":"out of memory"}}`); st.Status != JobFailed || st.Error != "out of memory" {
 		t.Errorf("failed: %+v", st)
 	}
-	if st := state(`{"status":"cancelled"}`); st.Status != JobCancelled {
+	// A stage this daemon has never heard of is no reason to fail a job.
+	if st := state(`{"status":"generating","progress":{"stage":"adetailer","detail":"sampling"}}`); st.Status != JobRunning || st.Permille != 0 {
+		t.Errorf("an unknown stage: %+v", st)
+	}
+	if st := state(`{"status":"cancelled","error":{"code":"cancelled","message":"job cancelled by client"}}`); st.Status != JobCancelled {
 		t.Errorf("cancelled: %+v", st)
 	}
 	for _, bad := range []string{`{"status":"completed","result":{"images":[]}}`, `{"status":"paused"}`, `not json`} {
@@ -371,11 +483,16 @@ func TestBearerKeyOnEveryRequest(t *testing.T) {
 		mu.Lock()
 		seen[r.Method+" "+r.URL.Path] = r.Header.Get("Authorization")
 		mu.Unlock()
+		if r.URL.Path == "/" {
+			return // the front page answers anybody, as the real one does
+		}
 		if r.Header.Get("Authorization") != "Bearer right-key" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		switch {
+		case r.URL.Path == "/sdcpp/v1/jobs/j1/cancel":
+			_, _ = w.Write([]byte(`{"cancel_requested":true,"status":"cancelled"}`))
 		case r.URL.Path == "/sdcpp/v1/img_gen":
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"id":"j1","status":"queued"}`))
@@ -409,7 +526,7 @@ func TestBearerKeyOnEveryRequest(t *testing.T) {
 		return ok
 	})
 	mu.Lock()
-	for _, call := range []string{"GET /", "POST /sdcpp/v1/img_gen", "GET /sdcpp/v1/jobs/j1", "POST /sdcpp/v1/jobs/j1/cancel"} {
+	for _, call := range []string{"GET /sdcpp/v1/capabilities", "POST /sdcpp/v1/img_gen", "GET /sdcpp/v1/jobs/j1", "POST /sdcpp/v1/jobs/j1/cancel"} {
 		if seen[call] != "Bearer right-key" {
 			t.Errorf("%s went out with Authorization %q", call, seen[call])
 		}
@@ -420,6 +537,9 @@ func TestBearerKeyOnEveryRequest(t *testing.T) {
 	theirs.apiKey = "another-process-key"
 	if st, _ := theirs.Health(context.Background()); st.Healthy {
 		t.Error("a server that answers 401 to our key passes for our child")
+	}
+	if err := theirs.checkHealth(context.Background()); !errors.Is(err, errForeignServer) {
+		t.Errorf("health of a port that refuses our key: %v", err)
 	}
 }
 

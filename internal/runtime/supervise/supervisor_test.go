@@ -2,6 +2,7 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -162,11 +163,13 @@ func TestStartFailureIsPromptAndNamesTheChild(t *testing.T) {
 	// No FLOCKD_FAKE_LLAMA_PORT: the child is the test binary asked to run
 	// no tests, which exits at once and never serves /health.
 	s := New(Options{Name: "llama-server", Prefix: "llamacpp", Bin: exe, Args: []string{"-test.run=^$"},
-		URL: "http://127.0.0.1:1", StartTimeout: 300 * time.Millisecond,
+		URL: "http://127.0.0.1:1", StartTimeout: 30 * time.Second,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))})
 	start := time.Now()
 	err = s.Start(context.Background())
-	if err == nil || err.Error() != "llamacpp: llama-server never became healthy: health check timed out after 300ms" {
+	// The child is gone long before the 30 s it was given: the start says
+	// so at once instead of polling a dead port.
+	if err == nil || !errors.Is(err, ErrExited) || !strings.HasPrefix(err.Error(), "llamacpp: llama-server never became healthy: it exited") {
 		t.Fatalf("err = %v", err)
 	}
 	if took := time.Since(start); took > 4*time.Second {
@@ -194,5 +197,41 @@ func TestKillRestartsTheChild(t *testing.T) {
 			t.Fatalf("no fresh healthy child: restarts=%d pid %d (was %d)", s.Restarts(), s.PID(), first)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A child that stays up and never answers is given its whole start
+// timeout, and no more.
+func TestStartTimesOutOnAChildThatNeverAnswers(t *testing.T) {
+	s, _ := newTestSupervisor(t)
+	s.startTimeout = 400 * time.Millisecond
+	s.healthyFn = func(context.Context) error { return fmt.Errorf("not yet") }
+	start := time.Now()
+	err := s.Start(context.Background())
+	if err == nil || err.Error() != "llamacpp: llama-server never became healthy: health check timed out after 400ms" {
+		t.Fatalf("err = %v", err)
+	}
+	if took := time.Since(start); took < 400*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("the start took %s", took)
+	}
+	if s.PID() != 0 && s.CheckHealth(context.Background()) == nil {
+		t.Error("the child still serves after a failed start")
+	}
+}
+
+// A health check that knows waiting cannot help (another process answers
+// on the port) ends the start at once, with its reason.
+func TestFatalHealthErrorEndsTheStart(t *testing.T) {
+	s, _ := newTestSupervisor(t)
+	s.startTimeout = 30 * time.Second
+	notOurs := errors.New("another process answers on the port")
+	s.healthyFn = func(context.Context) error { return Fatal(notOurs) }
+	start := time.Now()
+	err := s.Start(context.Background())
+	if !errors.Is(err, notOurs) {
+		t.Fatalf("err = %v, want the check's own reason", err)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Fatalf("the start took %s", took)
 	}
 }

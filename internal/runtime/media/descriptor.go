@@ -63,10 +63,13 @@ type Launch struct {
 	Accel string
 	// Budget is the operator's resource ceiling for this load.
 	Budget rt.ResourceBudget
-	// APIKey is a random secret made for this one server process. A
-	// family with BearerAuth passes it on the command line; the adapter
-	// then sends it with every request.
-	APIKey string
+	// APIKey is a random secret made for this one model load. A family
+	// with BearerAuth starts its server with it and the adapter sends it
+	// with every request. APIKeyFile is a file readable by this user only
+	// that holds it on one line: the way to hand it over, because a
+	// command line is visible to every user of the machine.
+	APIKey     string
+	APIKeyFile string
 }
 
 // Descriptor is everything the adapter needs to know about one runtime
@@ -113,8 +116,9 @@ type Descriptor struct {
 	// BearerAuth: the server is started with Launch.APIKey as its API key
 	// and every request, the health probe included, carries it as a
 	// bearer token. It is how the adapter knows it is talking to its own
-	// child: a runtime that fails to bind its port can exit quietly while
-	// another process answers there, and that one answers 401.
+	// child: a runtime that fails to bind its port can exit quietly, or
+	// share the port, while another process answers there, and that one
+	// answers 401. HealthPath must then be a route that asks for the key.
 	BearerAuth bool
 	// MaxConcurrent is how many requests the server takes at once; more
 	// wait in the adapter, never in the runtime. 0 = no limit here.

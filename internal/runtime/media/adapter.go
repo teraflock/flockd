@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -85,22 +88,47 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 	if err != nil {
 		return nil, err
 	}
+	var inst *instance
+	for attempt := 1; ; attempt++ {
+		inst, err = a.start(ctx, sel, m, res)
+		if err == nil {
+			break
+		}
+		// A server that found its port taken (it exits quietly, or shares
+		// the port with whoever had it) is started again on another port.
+		// Anything else is the model or the runtime, and trying again
+		// would fail the same way.
+		if attempt == startAttempts || !portTrouble(err) {
+			return nil, err
+		}
+		a.logger().Warn("runtime did not get its port; starting it on another", "runtime", a.Desc.Family, "model", m.ID, "attempt", attempt, "err", err)
+	}
+	if err := inst.warmUp(ctx); err != nil {
+		_ = inst.Shutdown(context.Background())
+		return nil, err
+	}
+	return inst, nil
+}
+
+// startAttempts is how many ports a load tries before it gives up.
+const startAttempts = 3
+
+// errForeignServer is the health check's verdict on a port that answers
+// but does not know this load's key: another process has it.
+var errForeignServer = errors.New("another process answers on the runtime's port (it does not know this server's key)")
+
+// portTrouble reports whether a failed start was the port's fault.
+func portTrouble(err error) bool {
+	var exited *supervise.ExitedError
+	return errors.Is(err, errForeignServer) || (errors.As(err, &exited) && exited.Clean())
+}
+
+// start launches the family's server for m on a fresh loopback port and
+// waits for it to be healthy.
+func (a *Adapter) start(ctx context.Context, sel llamacpp.Selection, m rt.ModelSpec, res rt.ResourceBudget) (*instance, error) {
 	port, err := supervise.EphemeralPort()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
-	}
-	key, err := newAPIKey()
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
-	}
-	launch := Launch{Model: m, Host: "127.0.0.1", Port: port, Accel: sel.Accel, Budget: res, APIKey: key}
-	args, err := a.Desc.Args(launch)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %s: %w", a.Desc.Family, m.ID, err)
-	}
-	var env []string
-	if a.Desc.Env != nil {
-		env = a.Desc.Env(launch)
 	}
 	inst := &instance{
 		desc:          a.Desc,
@@ -112,20 +140,34 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		progressEvery: a.ProgressInterval,
 	}
 	inst.life, inst.endAll = context.WithCancel(context.Background())
-	if a.Desc.BearerAuth {
-		inst.apiKey = key
+	if inst.progressEvery <= 0 {
+		inst.progressEvery = rt.MediaProgressInterval
 	}
 	if n := a.Desc.MaxConcurrent; n > 0 {
 		inst.sem = make(chan struct{}, n)
 	}
-	if inst.progressEvery <= 0 {
-		inst.progressEvery = rt.MediaProgressInterval
+	launch := Launch{Model: m, Host: "127.0.0.1", Port: port, Accel: sel.Accel, Budget: res}
+	if a.Desc.BearerAuth {
+		if err := inst.makeKey(); err != nil {
+			return nil, fmt.Errorf("%s: %w", a.Desc.Family, err)
+		}
+		launch.APIKey, launch.APIKeyFile = inst.apiKey, filepath.Join(inst.keyDir, keyFileName)
+	}
+	args, err := a.Desc.Args(launch)
+	if err != nil {
+		inst.dropKey()
+		return nil, fmt.Errorf("%s: %s: %w", a.Desc.Family, m.ID, err)
+	}
+	var env []string
+	if a.Desc.Env != nil {
+		env = a.Desc.Env(launch)
 	}
 	inst.sup = supervise.New(supervise.Options{
 		Name: a.Desc.Binary, Prefix: a.Desc.Family, Bin: sel.Path, Args: args, Env: env,
-		URL: inst.baseURL, Health: inst.checkHealth, StartTimeout: a.Desc.StartTimeout, Log: inst.log,
+		URL: inst.baseURL, Health: inst.startHealth, StartTimeout: a.Desc.StartTimeout, Log: inst.log,
 	})
 	if err := inst.sup.Start(ctx); err != nil {
+		inst.dropKey()
 		// The runtime's own last words are the useful part: a server that
 		// exits while loading says why on stderr.
 		if tail := inst.sup.Tail(); tail != "" {
@@ -133,20 +175,40 @@ func (a *Adapter) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudge
 		}
 		return nil, err
 	}
-	if err := inst.warmUp(ctx); err != nil {
-		_ = inst.Shutdown(context.Background())
-		return nil, err
-	}
 	return inst, nil
 }
 
-// newAPIKey makes the per-process secret of Launch.APIKey.
-func newAPIKey() (string, error) {
+// keyFileName is the file of Launch.APIKeyFile inside its private
+// directory.
+const keyFileName = "api-key"
+
+// makeKey makes the instance's key and the file that hands it to the
+// server: in a directory of its own that only this user can enter.
+func (i *instance) makeKey() error {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("api key: %w", err)
+		return fmt.Errorf("api key: %w", err)
 	}
-	return hex.EncodeToString(buf), nil
+	dir, err := os.MkdirTemp("", "flockd-"+i.desc.Family+"-")
+	if err != nil {
+		return fmt.Errorf("api key: %w", err)
+	}
+	key := hex.EncodeToString(buf)
+	if err := os.WriteFile(filepath.Join(dir, keyFileName), []byte(key+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return fmt.Errorf("api key: %w", err)
+	}
+	i.apiKey, i.keyDir = key, dir
+	return nil
+}
+
+// dropKey removes the key file. The server read it when it started; a
+// restarted server reads it again, so it lives as long as the instance.
+func (i *instance) dropKey() {
+	if i.keyDir != "" {
+		_ = os.RemoveAll(i.keyDir)
+		i.keyDir = ""
+	}
 }
 
 // warmUp runs the family's warm-up generation, if it has one, so that
@@ -182,8 +244,10 @@ type instance struct {
 	client        *http.Client
 	log           *slog.Logger
 	progressEvery time.Duration
-	// apiKey is sent as a bearer token with every request ("" = none).
+	// apiKey is sent as a bearer token with every request ("" = none);
+	// keyDir holds the file the server reads it from.
 	apiKey string
+	keyDir string
 	// sem holds one token per request the runtime is working on (nil =
 	// no limit).
 	sem chan struct{}
@@ -264,7 +328,19 @@ func (i *instance) healthPath() string {
 	return "/health"
 }
 
-// checkHealth is the supervisor's readiness probe and Health's.
+// startHealth is the supervisor's readiness probe. While a server of
+// ours starts, its port refuses connections; a port that answers and
+// does not know our key is somebody else's, and no amount of waiting
+// makes it ours.
+func (i *instance) startHealth(ctx context.Context) error {
+	err := i.checkHealth(ctx)
+	if errors.Is(err, errForeignServer) {
+		return supervise.Fatal(err)
+	}
+	return err
+}
+
+// checkHealth asks the runtime whether it is ready.
 func (i *instance) checkHealth(ctx context.Context) error {
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -278,6 +354,9 @@ func (i *instance) checkHealth(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if i.apiKey != "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		return errForeignServer
+	}
 	ok := resp.StatusCode == http.StatusOK
 	if i.desc.Healthy != nil {
 		ok = i.desc.Healthy(resp.StatusCode, body)
@@ -508,6 +587,7 @@ func (i *instance) Shutdown(ctx context.Context) error {
 	if i.sup != nil {
 		i.sup.Stop(ctx)
 	}
+	i.dropKey()
 	return nil
 }
 

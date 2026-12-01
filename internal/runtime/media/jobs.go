@@ -67,19 +67,23 @@ func (i *instance) paintJob(ctx context.Context, req *rt.ImageRequest) rt.TokenS
 			}
 		}()
 
-		interval := jobs.PollInterval
-		if interval <= 0 {
-			interval = time.Second
+		// The first polls come quickly and then space out to the
+		// family's interval: a small model is done in half a second and
+		// should not wait out a whole interval for somebody to notice,
+		// and a large one is not asked sixty times a second for a minute.
+		ceiling := jobs.PollInterval
+		if ceiling <= 0 {
+			ceiling = time.Second
 		}
-		poll := time.NewTicker(interval)
-		defer poll.Stop()
+		wait := min(firstPoll, ceiling)
 		permille, failures, lastSent := 0, 0, time.Now()
 		for {
 			select {
 			case <-genCtx.Done():
 				return
-			case <-poll.C:
+			case <-time.After(wait):
 			}
+			wait = min(wait*3/2, ceiling)
 			pollPath := jobs.PollPath(id)
 			status, raw, err := i.call(genCtx, http.MethodGet, pollPath, nil)
 			if err == nil && status != http.StatusOK {
@@ -142,21 +146,51 @@ func (i *instance) paintJob(ctx context.Context, req *rt.ImageRequest) rt.TokenS
 	return rt.NewChanStream(ch, cancel)
 }
 
-// cancelJob tells the runtime to stop a job. It runs when the request's
-// own context has already ended, so it has a short one of its own.
+// firstPoll is how soon a job is first asked about.
+const firstPoll = 50 * time.Millisecond
+
+// cancelSettle bounds the wait for a cancelled job to actually stop.
+const cancelSettle = 30 * time.Second
+
+// cancelJob tells the runtime to stop a job and waits until it has. A
+// running job is only asked to stop: it goes on to its next checkpoint
+// (the end of the sampling step it is in) and is "generating" until
+// then. The caller holds the runtime's one slot meanwhile, so the next
+// request is not queued behind work that is still winding down. It runs
+// when the request's own context has already ended, so it has one of its
+// own.
 func (i *instance) cancelJob(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cancelSettle)
 	defer cancel()
-	path := i.desc.Image.Jobs.CancelPath(id)
-	status, raw, err := i.call(ctx, http.MethodPost, path, nil)
+	jobs := i.desc.Image.Jobs
+	start := time.Now()
+	status, raw, err := i.call(ctx, http.MethodPost, jobs.CancelPath(id), nil)
 	switch {
 	case err != nil:
 		i.log.Warn("could not cancel the generation at the runtime", "job", id, "err", err)
+		return
 	case status < 200 || status > 299:
 		i.log.Warn("the runtime refused to cancel the generation", "job", id, "status", status, "answer", runtimeErrorMessage(raw))
-	default:
-		i.log.Info("generation cancelled at the runtime", "job", id)
+		return
 	}
+	for wait := firstPoll; ; wait = min(wait*3/2, time.Second) {
+		status, raw, err := i.call(ctx, http.MethodGet, jobs.PollPath(id), nil)
+		if err != nil || status != http.StatusOK {
+			break // the runtime is gone or has forgotten the job: nothing is running
+		}
+		if st, err := jobs.State(raw); err != nil || st.Status != JobRunning {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			i.log.Warn("the generation is still running at the runtime after it was cancelled", "job", id, "waited", cancelSettle)
+			return
+		case <-i.ending():
+			return // shutting down: the process is about to be stopped anyway
+		case <-time.After(wait):
+		}
+	}
+	i.log.Info("generation cancelled at the runtime", "job", id, "took", time.Since(start).Round(time.Millisecond))
 }
 
 // call makes one small request to the runtime and reads the whole answer.
@@ -178,4 +212,13 @@ func (i *instance) call(ctx context.Context, method, path string, body any) (sta
 		return resp.StatusCode, nil, fmt.Errorf("the runtime's answer is larger than %d MiB", maxImageResponse>>20)
 	}
 	return resp.StatusCode, raw, nil
+}
+
+// ending is closed when the instance shuts down (never, for an instance
+// that has no lifetime of its own).
+func (i *instance) ending() <-chan struct{} {
+	if i.life == nil {
+		return nil
+	}
+	return i.life.Done()
 }

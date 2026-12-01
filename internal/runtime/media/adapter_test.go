@@ -520,9 +520,13 @@ func TestLoadWaitsForHealthAndReportsWhyItFailed(t *testing.T) {
 	m := speechModel(t)
 	m.Files[0].Path += ".gone"
 	d := fakeFamily()
-	d.StartTimeout = 2 * time.Second
+	d.StartTimeout = time.Minute // the exit is noticed at once, not at the timeout
+	began := time.Now()
 	_, err := fakeAdapter(t, d).Load(context.Background(), m, rt.ResourceBudget{})
-	if err == nil || !strings.Contains(err.Error(), "never became healthy") || !strings.Contains(err.Error(), "cannot open voices file") {
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a runtime that exited while starting was waited for %s", took)
+	}
+	if err == nil || !strings.Contains(err.Error(), "never became healthy: it exited: exit status 2") || !strings.Contains(err.Error(), "cannot open voices file") {
 		t.Fatalf("err = %v, want the failed start with the runtime's own message", err)
 	}
 	if !strings.HasPrefix(err.Error(), "fake: fake-media never became healthy") {
