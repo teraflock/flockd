@@ -15,9 +15,9 @@ import (
 // directExec lists the files that build for Windows and may still call
 // os/exec themselves, each with the reason it is safe.
 var directExec = map[string]string{
-	"internal/quietexec/quietexec.go":         "the wrapper itself",
-	"internal/runtime/llamacpp/supervisor.go": "llama-server: childSysProcAttr sets CREATE_NO_WINDOW and a process group",
-	"internal/browser/browser.go":             "rundll32 is a windowed program, not a console one: no console is created for it",
+	"internal/quietexec/quietexec.go":          "the wrapper itself",
+	"internal/runtime/supervise/supervisor.go": "llama-server and the media runtimes: childSysProcAttr sets CREATE_NO_WINDOW and a process group",
+	"internal/browser/browser.go":              "rundll32 is a windowed program, not a console one: no console is created for it",
 }
 
 // A helper started with plain os/exec from the console-less daemon opens

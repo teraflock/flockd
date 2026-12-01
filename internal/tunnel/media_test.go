@@ -433,7 +433,9 @@ func TestMediaDispatchDeadline(t *testing.T) {
 }
 
 // captureEngine records the runtime request a dispatch became.
-type captureEngine struct{ got atomic.Pointer[rt.CompletionRequest] }
+type captureEngine struct {
+	got atomic.Pointer[rt.CompletionRequest]
+}
 
 func (e *captureEngine) Complete(_ context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
 	e.got.Store(&req)

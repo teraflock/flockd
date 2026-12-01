@@ -138,7 +138,7 @@ func TestCatalogEntryUsable(t *testing.T) {
 		m    CatalogModel
 		want string
 	}{
-		"a kind from a newer catalog": {CatalogModel{ID: "v", SHA256: "x", Kind: "video"}, `"video" is not known`},
+		"a kind from a newer catalog":  {CatalogModel{ID: "v", SHA256: "x", Kind: "video"}, `"video" is not known`},
 		"speech without its block":     {edit(voice, func(m *CatalogModel) { m.Speech = nil }), "speech block"},
 		"speech block on a chat model": {edit(voice, func(m *CatalogModel) { m.Kind = "chat" }), "speech block"},
 		"speech with no voices":        {edit(voice, func(m *CatalogModel) { m.Speech.Voices = nil }), "voices"},
@@ -368,7 +368,7 @@ func TestLocalMediaModel(t *testing.T) {
 	_ = os.WriteFile(voices, []byte("voices"), 0o644)
 	spec := &typesv1.ModelSpec{Id: "my-kokoro", Kind: typesv1.ModelKind_MODEL_KIND_SPEECH,
 		ArtifactUrl: LocalArtifactURL(main), Sha256: shaOf([]byte("onnx")),
-		Files:       []*typesv1.ArtifactFile{{Role: "voices", Url: LocalArtifactURL(voices), Sha256: shaOf([]byte("voices"))}}}
+		Files: []*typesv1.ArtifactFile{{Role: "voices", Url: LocalArtifactURL(voices), Sha256: shaOf([]byte("voices"))}}}
 	m, _ := NewManager(t.TempDir(), 0, quietLog())
 	a, err := m.EnsureArtifact(context.Background(), spec, OriginOperator)
 	if err != nil {
