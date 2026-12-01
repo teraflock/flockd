@@ -15,6 +15,7 @@ import (
 	"github.com/teraflock/flockd/internal/memory"
 	"github.com/teraflock/flockd/internal/modelops"
 	"github.com/teraflock/flockd/internal/models"
+	rt "github.com/teraflock/flockd/internal/runtime"
 )
 
 // The limits API (GET/PUT /api/v1/limits) is how the desktop app, the
@@ -269,24 +270,28 @@ func (s *Server) validateLimits(lim gen.Limits, cur SettingsValues) ([]governor.
 // "an embedding model"), going by the loaded model or the catalog; ""
 // when it is a chat model or unknown here.
 func (s *Server) nonChatKind(id string) string {
-	kind := func(decision, embeddings bool) string {
-		switch {
-		case decision:
+	kind := func(served string) string {
+		switch served {
+		case rt.ServedDecision:
 			return "a decision model"
-		case embeddings:
+		case rt.ServedEmbedding:
 			return "an embedding model"
+		case rt.ServedSpeech:
+			return "a speech model"
+		case rt.ServedImage:
+			return "an image model"
 		}
 		return ""
 	}
 	for _, m := range s.deps.Engine.Models() {
 		if m.Spec.ID == id {
-			return kind(m.Spec.Decision, m.Spec.Embeddings)
+			return kind(m.Spec.ServedKind())
 		}
 	}
 	if ops := s.deps.ModelOps; ops != nil {
 		if cat, err := ops.Catalog(context.Background(), false); err == nil {
 			if e, ok := cat.Find(id); ok {
-				return kind(e.Decision, e.Embeddings)
+				return kind(e.ServedKind())
 			}
 		}
 	}

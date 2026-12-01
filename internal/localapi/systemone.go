@@ -57,6 +57,11 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	requested := req.Model
 	req.Model = s.resolveModel(r.Context(), req.Model)
 	if !s.isDecisionModel(r.Context(), req.Model) {
+		// A speech or image model has an endpoint of its own; name it.
+		if m, ok := s.servedModel(r.Context(), req.Model); ok && (m.kind == rt.ServedSpeech || m.kind == rt.ServedImage) {
+			writeAPIError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", engine.WrongKindError(req.Model, m.kind).Error())
+			return
+		}
 		writeAPIError(w, http.StatusNotFound, "invalid_request_error", "model_not_found",
 			fmt.Sprintf("model %q is not a decision model on this node; /v1/systemone serves models with decision: true (use /v1/chat/completions for chat models)", requested))
 		return

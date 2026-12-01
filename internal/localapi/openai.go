@@ -48,8 +48,9 @@ func writeEngineError(w http.ResponseWriter, err error) {
 		// The runtime refused the input itself (an embedding input over
 		// the model's context): the caller's to fix, not a server fault.
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-	case errors.Is(err, engine.ErrDecisionModel):
-		// Same status, code and wording as the mesh gateway.
+	case errors.Is(err, engine.ErrDecisionModel), errors.Is(err, engine.ErrWrongKind):
+		// Same status, code and wording as the mesh gateway: the model is
+		// served by another endpoint, which the message names.
 		writeAPIError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
 	case errors.Is(err, engine.ErrModelNotFound):
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", err.Error())
@@ -214,6 +215,14 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 		// field the mesh gateway publishes: ["text"], or ["text","image"]
 		// when the loaded instance has its vision projector.
 		InputModalities []string `json:"input_modalities"`
+		// Kind is what the model is for, and the rest what a request to
+		// a media model may ask: enough to build a valid request from
+		// this list alone (proto design note 2026-11-30-media-output).
+		Kind        string   `json:"kind"`
+		Voices      []string `json:"voices,omitempty"`       // speech
+		Formats     []string `json:"formats,omitempty"`      // speech
+		Sizes       []string `json:"sizes,omitempty"`        // image
+		DefaultSize string   `json:"default_size,omitempty"` // image
 	}
 	out := struct {
 		Object string  `json:"object"`
@@ -224,8 +233,18 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 		if rt.TakesImages(m.Instance) {
 			modalities = append(modalities, "image")
 		}
-		out.Data = append(out.Data, model{ID: m.Spec.ID, Object: "model", Created: s.start.Unix(), OwnedBy: "teraflock", InputModalities: modalities})
+		row := model{ID: m.Spec.ID, Object: "model", Created: s.start.Unix(), OwnedBy: "teraflock",
+			InputModalities: modalities, Kind: m.Spec.ServedKind()}
+		if sp := m.Spec.Speech; sp != nil {
+			row.Voices, row.Formats = sp.Voices, sp.Formats
+		}
+		if im := m.Spec.Image; im != nil {
+			row.Sizes, row.DefaultSize = im.Sizes, im.DefaultSize
+		}
+		out.Data = append(out.Data, row)
 	}
+	// A stable order: the list is what a client builds requests from.
+	sort.Slice(out.Data, func(i, j int) bool { return out.Data[i].ID < out.Data[j].ID })
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -600,6 +619,13 @@ func (s *Server) complete(ctx context.Context, creq rt.CompletionRequest) (rt.To
 	// loaded one, this covers the one that is only on disk.
 	if creq.Kind != rt.KindDecision && creq.Model != "" && s.isDecisionModel(ctx, creq.Model) {
 		return nil, engine.DecisionModelError(creq.Model)
+	}
+	// The same for a speech or image model: it answers its own endpoint
+	// only, and is not loaded to be told so.
+	if creq.Model != "" && creq.Kind != rt.KindSpeech && creq.Kind != rt.KindImage {
+		if m, ok := s.servedModel(ctx, creq.Model); ok && (m.kind == rt.ServedSpeech || m.kind == rt.ServedImage) {
+			return nil, engine.WrongKindError(creq.Model, m.kind)
+		}
 	}
 	stream, err := s.deps.Engine.Complete(ctx, creq)
 	if !errors.Is(err, engine.ErrModelNotFound) || creq.Model == "" ||

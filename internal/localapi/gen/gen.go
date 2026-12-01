@@ -130,6 +130,8 @@ const (
 	ModelActivityKindChat      ModelActivityKind = "chat"
 	ModelActivityKindDecision  ModelActivityKind = "decision"
 	ModelActivityKindEmbedding ModelActivityKind = "embedding"
+	ModelActivityKindImage     ModelActivityKind = "image"
+	ModelActivityKindSpeech    ModelActivityKind = "speech"
 )
 
 // Valid indicates whether the value is a known member of the ModelActivityKind enum.
@@ -140,6 +142,10 @@ func (e ModelActivityKind) Valid() bool {
 	case ModelActivityKindDecision:
 		return true
 	case ModelActivityKindEmbedding:
+		return true
+	case ModelActivityKindImage:
+		return true
+	case ModelActivityKindSpeech:
 		return true
 	default:
 		return false
@@ -170,6 +176,8 @@ const (
 	RequestKindCompletion RequestKind = "completion"
 	RequestKindDecision   RequestKind = "decision"
 	RequestKindEmbedding  RequestKind = "embedding"
+	RequestKindImage      RequestKind = "image"
+	RequestKindSpeech     RequestKind = "speech"
 )
 
 // Valid indicates whether the value is a known member of the RequestKind enum.
@@ -182,6 +190,10 @@ func (e RequestKind) Valid() bool {
 	case RequestKindDecision:
 		return true
 	case RequestKindEmbedding:
+		return true
+	case RequestKindImage:
+		return true
+	case RequestKindSpeech:
 		return true
 	default:
 		return false
@@ -277,36 +289,54 @@ type CatalogEntry struct {
 	Decision bool `json:"decision"`
 	Default  bool `json:"default"`
 
+	// DefaultSize The size an image request gets when it names none.
+	DefaultSize *string `json:"default_size,omitempty"`
+
 	// DisplayName Human-readable name incl. quant ("Qwen3.8 27B · Q4_K_M") — show this, not the id: ids are ambiguous now that model lines carry point versions (qwen3-8b vs qwen3.8-27b). Optional: absent when the daemon's catalog predates the field.
 	DisplayName *string `json:"display_name,omitempty"`
 	Embeddings  bool    `json:"embeddings"`
 	Family      string  `json:"family"`
-	Id          string  `json:"id"`
-	Installed   bool    `json:"installed"`
-	License     string  `json:"license"`
-	Loaded      bool    `json:"loaded"`
-	MinRamMb    int64   `json:"min_ram_mb"`
-	MinVramMb   int64   `json:"min_vram_mb"`
-	ParamsB     float64 `json:"params_b"`
+
+	// Formats The formats a speech or image model produces.
+	Formats   *[]string `json:"formats,omitempty"`
+	Id        string    `json:"id"`
+	Installed bool      `json:"installed"`
+
+	// Kind What the model is for: chat | embedding | decision | speech | image. A catalog newer than this daemon may carry a kind it does not know; such a model cannot be loaded here.
+	Kind      string  `json:"kind"`
+	License   string  `json:"license"`
+	Loaded    bool    `json:"loaded"`
+	MinRamMb  int64   `json:"min_ram_mb"`
+	MinVramMb int64   `json:"min_vram_mb"`
+	ParamsB   float64 `json:"params_b"`
 
 	// PartsDone Files downloaded and verified so far; present while downloading a multi-file model.
 	PartsDone *int `json:"parts_done,omitempty"`
 
-	// PartsTotal Files in the artifact (GGUF shards plus mmproj); present only for multi-file models. `size_bytes` is already their sum.
+	// PartsTotal Files in the artifact (GGUF shards plus mmproj, or a media model's main file plus its files by role); present only for multi-file models. `size_bytes` is the shards' or the main file's; mmproj and files by role come on top.
 	PartsTotal  *int   `json:"parts_total,omitempty"`
 	PayoutClass string `json:"payout_class"`
 	Quant       string `json:"quant"`
 
 	// ReceivedBytes Live progress summed over every file; present only while downloading.
 	ReceivedBytes *int64 `json:"received_bytes,omitempty"`
-	Sha256        string `json:"sha256"`
-	SizeBytes     int64  `json:"size_bytes"`
+
+	// Runtime The runtime family that serves the model: `llamacpp`, or a media runtime. A model can be loaded only when the family is enabled on this node (`runtime.families.<name>`).
+	Runtime   string `json:"runtime"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+
+	// Sizes An image model's sizes, each `<width>x<height>`.
+	Sizes *[]string `json:"sizes,omitempty"`
 
 	// State downloading | ready; present when the artifact is local.
 	State *string `json:"state,omitempty"`
 
 	// TotalBytes What the download fetches in all — `size_bytes` plus the mmproj sidecar when there is one — the denominator for `received_bytes`. Present only while downloading.
 	TotalBytes *int64 `json:"total_bytes,omitempty"`
+
+	// Voices A speech model's voices.
+	Voices *[]string `json:"voices,omitempty"`
 }
 
 // CatalogList defines model for CatalogList.
@@ -399,7 +429,7 @@ type Error struct {
 
 // FinishedRequest A request that ended. No content.
 type FinishedRequest struct {
-	// CompletionTokens Generated tokens: the runtime's usage figure, or the count streamed before a cancellation. 0 for embeddings and decisions.
+	// CompletionTokens Generated tokens: the runtime's usage figure, or the count streamed before a cancellation. 0 for embeddings, decisions, speech and images.
 	CompletionTokens int    `json:"completion_tokens"`
 	DurationMs       int64  `json:"duration_ms"`
 	Id               string `json:"id"`
@@ -459,7 +489,7 @@ type InflightRequest struct {
 	Origin    RequestOrigin `json:"origin"`
 	StartedAt time.Time     `json:"started_at"`
 
-	// Tokens Tokens generated so far (reasoning included). Always 0 for embeddings and decisions, which generate nothing.
+	// Tokens Tokens generated so far (reasoning included). Always 0 for embeddings, decisions, speech and images, which generate no tokens.
 	Tokens int `json:"tokens"`
 }
 
@@ -626,7 +656,7 @@ type ModelActivity struct {
 	// InflightByKind The same, by RequestKind (only kinds that are in flight).
 	InflightByKind map[string]int `json:"inflight_by_kind"`
 
-	// Kind What the model is for (catalog flags).
+	// Kind What the model is for (the catalog's `kind`).
 	Kind ModelActivityKind `json:"kind"`
 
 	// LastRequestAt When the most recent request started. Set the moment a request starts, so it is always present while `inflight` > 0; absent only when the model has served none since it was loaded.
@@ -634,7 +664,7 @@ type ModelActivity struct {
 	Model         string     `json:"model"`
 }
 
-// ModelActivityKind What the model is for (catalog flags).
+// ModelActivityKind What the model is for (the catalog's `kind`).
 type ModelActivityKind string
 
 // ModelList defines model for ModelList.
@@ -665,18 +695,27 @@ type ModelRow struct {
 	// Assignment Coordinator placement status for this model, when the mesh asked for it. Failures and refusals stay visible for ten minutes.
 	Assignment *Assignment `json:"assignment,omitempty"`
 
-	// ContextPerSlot Present while loaded; tokens of context each request gets.
-	ContextPerSlot *int   `json:"context_per_slot,omitempty"`
-	Default        bool   `json:"default"`
-	Id             string `json:"id"`
+	// ContextPerSlot Present while loaded; tokens of context each request gets. Absent for a speech or image model, which has no context.
+	ContextPerSlot *int `json:"context_per_slot,omitempty"`
+	Default        bool `json:"default"`
+
+	// DefaultSize The size an image request gets when it names none.
+	DefaultSize *string `json:"default_size,omitempty"`
+
+	// Formats The formats the model produces: a speech model's `response_format` values (of wav, pcm, mp3, opus, flac), an image model's `output_format` values (of png, jpeg).
+	Formats *[]string `json:"formats,omitempty"`
+	Id      string    `json:"id"`
 
 	// IdleSince Present while loaded and not serving; the daemon unloads the instance after `idle_unload_seconds` (default model exempt).
 	IdleSince *time.Time `json:"idle_since,omitempty"`
 
 	// ImageInput The loaded instance takes image input: the model has a vision projector and the runtime loaded it. Present (true) only while the model is loaded that way; a chat request may then carry `image_url` content parts.
-	ImageInput *bool     `json:"image_input,omitempty"`
-	LastUsed   time.Time `json:"last_used"`
-	Loaded     bool      `json:"loaded"`
+	ImageInput *bool `json:"image_input,omitempty"`
+
+	// Kind What the model is for: chat | embedding | decision | speech | image. From the loaded model, else from the catalog; absent for a model that is neither loaded nor in the catalog.
+	Kind     *string   `json:"kind,omitempty"`
+	LastUsed time.Time `json:"last_used"`
+	Loaded   bool      `json:"loaded"`
 
 	// LoadedMb Measured memory footprint; present only while loaded.
 	LoadedMb *int64 `json:"loaded_mb,omitempty"`
@@ -687,7 +726,7 @@ type ModelRow struct {
 	// PartsDone How many of `parts_total` are downloaded and verified; present with it. Shards download one at a time, so the one in flight is `parts_done + 1`.
 	PartsDone *int `json:"parts_done,omitempty"`
 
-	// PartsTotal Files in the artifact: the GGUF shards of a sharded model plus its mmproj sidecar when it has one. Present only for such multi-file models (a plain single-file model omits it). They live in `<models dir>/<id>/` under their upstream names; `path` is the first shard.
+	// PartsTotal Files in the artifact: the GGUF shards of a sharded model plus its mmproj sidecar when it has one, or a speech or image model's main file plus its files by role (voices, VAE, text encoders). Present only for such models (a plain single-file model omits it). They live in `<models dir>/<id>/` under their upstream names; `path` is the first shard, or the main file.
 	PartsTotal *int `json:"parts_total,omitempty"`
 
 	// Path Absolute artifact path; present when the file exists.
@@ -701,11 +740,17 @@ type ModelRow struct {
 	ReceivedBytes *int64 `json:"received_bytes,omitempty"`
 	SizeBytes     int64  `json:"size_bytes"`
 
-	// Slots Present while loaded: requests the model serves at once right now. For a chat model it moves between `min_concurrent` and `max_concurrent` with demand.
+	// Sizes An image model's sizes, each `<width>x<height>`.
+	Sizes *[]string `json:"sizes,omitempty"`
+
+	// Slots Present while loaded: requests the model serves at once right now. For a chat model it moves between `min_concurrent` and `max_concurrent` with demand; a speech or image model serves one at a time.
 	Slots *int `json:"slots,omitempty"`
 
 	// State assigned | downloading | ready | missing. `assigned` is a coordinator placement queued behind other work (nothing on disk yet). `missing` means the index knows the model but its file is gone from disk (deleted outside the daemon); it no longer counts against the budget and loads re-download it.
 	State string `json:"state"`
+
+	// Voices A speech model's voices (`voice` of `POST /v1/audio/speech`).
+	Voices *[]string `json:"voices,omitempty"`
 }
 
 // NodeActivity The "now" summary carried by every Status.

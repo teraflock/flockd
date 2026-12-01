@@ -70,12 +70,22 @@ func (s *Server) GetCatalog(w http.ResponseWriter, r *http.Request, params gen.G
 			ContextLength: int64(m.ContextLength),
 			Embeddings:    m.Embeddings,
 			Decision:      m.Decision,
+			Kind:          m.ServedKind(),
+			Runtime:       m.RuntimeFamily(),
 			Loaded:        loaded[m.ID],
 			Default:       m.ID == def,
 		}
-		if len(m.Parts) > 0 || m.Mmproj != nil {
-			// A multi-file artifact: shards, or one GGUF plus its mmproj.
-			n := max(len(m.Parts), 1) + boolInt(m.Mmproj != nil)
+		if sp := m.SpeechModel(); sp != nil {
+			row.Voices, row.Formats = &sp.Voices, &sp.Formats
+		}
+		if im := m.ImageModel(); im != nil {
+			size := im.DefaultSize
+			row.Sizes, row.Formats, row.DefaultSize = &im.Sizes, &im.Formats, &size
+		}
+		if len(m.Parts) > 0 || m.Mmproj != nil || len(m.Files) > 0 || m.Media() {
+			// A multi-file artifact: shards, or one GGUF plus its mmproj,
+			// or a media model's main file plus its files by role.
+			n := max(len(m.Parts), 1) + boolInt(m.Mmproj != nil) + len(m.Files)
 			row.PartsTotal = &n
 		}
 		if i, ok := installed[m.ID]; ok {

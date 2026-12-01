@@ -220,7 +220,32 @@ func (s *Server) ListModels(w http.ResponseWriter, _ *http.Request) {
 		loadedMB = s.deps.ModelOps.Memory().Models
 		layouts = s.deps.ModelOps.Layouts()
 	}
+	// What each model is for, and what a media model offers: from the
+	// loaded model, else from the catalog (the cached copy; listing
+	// models never waits on the catalog host).
+	served := map[string]servedModel{}
+	if ops := s.deps.ModelOps; ops != nil {
+		if cat := ops.CachedCatalog(); cat != nil {
+			for _, m := range cat.Models {
+				served[m.ID] = servedModel{kind: m.ServedKind(), speech: m.SpeechModel(), image: m.ImageModel()}
+			}
+		}
+	}
+	for _, m := range s.deps.Engine.Models() {
+		served[m.Spec.ID] = servedModel{kind: m.Spec.ServedKind(), speech: m.Spec.Speech, image: m.Spec.Image}
+	}
 	decorate := func(row *gen.ModelRow) {
+		if m, ok := served[row.Id]; ok {
+			kind := m.kind
+			row.Kind = &kind
+			if sp := m.speech; sp != nil {
+				row.Voices, row.Formats = &sp.Voices, &sp.Formats
+			}
+			if im := m.image; im != nil {
+				size := im.DefaultSize
+				row.Sizes, row.Formats, row.DefaultSize = &im.Sizes, &im.Formats, &size
+			}
+		}
 		if !row.Loaded {
 			return
 		}
@@ -229,7 +254,11 @@ func (s *Server) ListModels(w http.ResponseWriter, _ *http.Request) {
 		}
 		if l, ok := layouts[row.Id]; ok && l.Slots > 0 {
 			slots, ctx := l.Slots, l.CtxPerSlot
-			row.Slots, row.ContextPerSlot = &slots, &ctx
+			row.Slots = &slots
+			// A speech or image model has no context to report.
+			if ctx > 0 {
+				row.ContextPerSlot = &ctx
+			}
 		}
 		if u, ok := s.deps.Engine.Usage(row.Id); ok && u.Inflight == 0 {
 			t := u.LastUsed
@@ -295,6 +324,7 @@ func (s *Server) ListModels(w http.ResponseWriter, _ *http.Request) {
 			Assignment: assignmentToGen(p),
 		}
 		row.PlacementReason = row.Assignment.Reason
+		decorate(&row)
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Id < rows[j].Id })

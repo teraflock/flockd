@@ -162,6 +162,10 @@ func New(deps Deps) *Server {
 	// Typed decisions (TypeSafe "System One" API) — same keyless-loopback
 	// rule as the OpenAI routes, typed in the spec under the `openai` tag.
 	s.mux.HandleFunc("POST /v1/systemone", s.authV1(s.handleSystemOne))
+	// Media output: text to speech and image generation. OpenAI's
+	// endpoints with the mesh gateway's contract, typed in the spec.
+	s.mux.HandleFunc("POST /v1/audio/speech", s.authV1(s.handleAudioSpeech))
+	s.mux.HandleFunc("POST /v1/images/generations", s.authV1(s.handleImageGenerations))
 
 	// Daemon management API: routes come from api/openapi.yaml via
 	// oapi-codegen (make gen) — the spec is the router, so the two cannot

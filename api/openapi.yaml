@@ -15,7 +15,10 @@ info:
       completeness but their schemas are owned by that external standard.
       The exception is `POST /v1/systemone` (typed decisions, TypeSafe's
       "System One" API), which is fully typed here: `SystemOneRequest` /
-      `SystemOneResponse`.
+      `SystemOneResponse`. The two media endpoints, `POST /v1/audio/speech`
+      and `POST /v1/images/generations`, are OpenAI's with the limits and
+      extensions of the mesh gateway, and are typed here too
+      (`SpeechRequest`, `ImageGenerationRequest` / `ImageGenerationResponse`).
       Keyless on loopback unless `local_api.require_auth_v1` is set.
   version: "1.0"
 servers:
@@ -440,6 +443,17 @@ paths:
       operationId: openaiListModels
       summary: OpenAI-compatible model list
       security: []
+      description: |
+        Every loaded model, as OpenAI's `list` object. Beyond `id`, each
+        entry says what the model is for and what a request may ask of
+        it, so a client can build a valid request from the list alone
+        (the same fields as the mesh gateway's list):
+
+        - `kind`: `chat` | `embedding` | `decision` | `speech` | `image`;
+        - `input_modalities`: `["text"]`, or `["text","image"]` for a chat
+          model loaded with its vision projector;
+        - a speech model: `voices` and `formats`;
+        - an image model: `sizes` and `default_size`.
       responses:
         "200":
           description: OpenAI `list` object of loaded models.
@@ -482,9 +496,11 @@ paths:
               schema: { type: object }
         "404":
           description: >-
-            Unknown model, or a decision model (`error.code:
-            model_not_found`, "model \"<id>\" is a decision model: use POST
-            /v1/systemone").
+            Unknown model, or a model that is served by another endpoint
+            (`error.code: model_not_found`): a decision model ("model
+            \"<id>\" is a decision model: use POST /v1/systemone"), a
+            speech model ("... use POST /v1/audio/speech") or an image
+            model ("... use POST /v1/images/generations").
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -512,9 +528,11 @@ paths:
               schema: { type: object }
         "404":
           description: >-
-            Unknown model, or a decision model (`error.code:
-            model_not_found`, "model \"<id>\" is a decision model: use POST
-            /v1/systemone").
+            Unknown model, or a model that is served by another endpoint
+            (`error.code: model_not_found`): a decision model ("model
+            \"<id>\" is a decision model: use POST /v1/systemone"), a
+            speech model ("... use POST /v1/audio/speech") or an image
+            model ("... use POST /v1/images/generations").
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -544,9 +562,11 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
           description: >-
-            Unknown model, or a decision model (`error.code:
-            model_not_found`, "model \"<id>\" is a decision model: use POST
-            /v1/systemone").
+            Unknown model, or a model that is served by another endpoint
+            (`error.code: model_not_found`): a decision model ("model
+            \"<id>\" is a decision model: use POST /v1/systemone"), a
+            speech model ("... use POST /v1/audio/speech") or an image
+            model ("... use POST /v1/images/generations").
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -635,7 +655,8 @@ paths:
           description: >-
             Unknown model, or a model that is not a decision model
             (`error.code: model_not_found`; chat models are served by
-            `/v1/chat/completions`).
+            `/v1/chat/completions`, speech models by `/v1/audio/speech`,
+            image models by `/v1/images/generations`).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -650,6 +671,161 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "500":
           description: The runtime failed to answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: The governor refuses inference right now (state in the message).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/audio/speech:
+    post:
+      tags: [openai]
+      operationId: createSpeech
+      summary: Text to speech (OpenAI-compatible)
+      description: |
+        Speaks `input` with a speech model (catalog `kind: speech`) and
+        answers with the audio file itself, written as the runtime
+        produces it. Same contract and validation as the mesh gateway's
+        `POST /v1/audio/speech` (proto design note
+        2026-11-30-media-output).
+
+        `model` is a concrete catalog id, a manifest id or its
+        `flock/<id>` alias, resolved as on the chat routes. The model is
+        loaded on demand when it is on disk but not in memory. `GET
+        /v1/models` lists each speech model's `voices` and `formats`.
+
+        Unknown fields are ignored.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SpeechRequest" }
+            example:
+              model: flock/kokoro-82m
+              input: Hello from the mesh.
+              voice: af_heart
+              response_format: wav
+              speed: 1.0
+      responses:
+        "200":
+          description: >-
+            The audio file, streamed. `Content-Type` is the format's
+            (`audio/wav`, `audio/pcm`, `audio/mpeg`, `audio/ogg`,
+            `audio/flac`); `X-Flock-Request-Id` names the request and
+            `X-Flock-Node` the node. A failure after the first bytes ends
+            the response without completing it.
+          content:
+            audio/*:
+              schema: { type: string, format: binary }
+        "400":
+          description: >-
+            Invalid request. `error.code`: `input_too_long` (more than
+            4096 code points), `invalid_voice` (the message lists the
+            model's voices), `unsupported_format` (the message lists its
+            formats), `invalid_speed`; no code for a missing `model` or
+            `input` or a body that is not JSON.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: >-
+            `error.code: model_not_found`: the model is not a speech model
+            on this node. For a model of another kind the message names
+            the endpoint that serves it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: >-
+            `error.code: invalid_input`: the runtime itself refused the
+            input (text it cannot speak). Another node would refuse it too.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: The runtime failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: The governor refuses inference right now (state in the message).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/images/generations:
+    post:
+      tags: [openai]
+      operationId: createImage
+      summary: Image generation (OpenAI-compatible)
+      description: |
+        Generates one image from `prompt` with an image model (catalog
+        `kind: image`). Same contract and validation as the mesh
+        gateway's `POST /v1/images/generations` (proto design note
+        2026-11-30-media-output).
+
+        The denoising steps and the guidance scale are the model's
+        catalog values and cannot be set. The response says which `seed`
+        was used: the request's, or the one picked for it. The request
+        is answered when the image is done; closing the connection
+        cancels the generation.
+
+        `model` resolves as on the chat routes and is loaded on demand
+        when it is on disk. `GET /v1/models` lists each image model's
+        `sizes` and `default_size`. Unknown fields are ignored.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImageGenerationRequest" }
+            example:
+              model: flock/flux.1-schnell
+              prompt: a lighthouse at dusk, oil painting
+              size: 1024x1024
+              seed: 7
+      responses:
+        "200":
+          description: The image, base64 in `data[0].b64_json`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImageGenerationResponse" }
+              example:
+                created: 1796083200
+                data: [{ b64_json: "iVBORw0KGgo..." }]
+                seed: 7
+                usage: { images: 1, megapixels: 1.05 }
+        "400":
+          description: >-
+            Invalid request. `error.code`: `prompt_too_long` (more than
+            4000 code points), `unsupported_size` (the message lists the
+            model's sizes), `unsupported_n` (anything but 1),
+            `unsupported_response_format` (`url`: nothing on the mesh
+            hosts files), `unsupported_format` (`output_format`); no code
+            for a missing `model` or `prompt` or a body that is not JSON.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: >-
+            `error.code: model_not_found`: the model is not an image model
+            on this node. For a model of another kind the message names
+            the endpoint that serves it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: >-
+            `error.code: invalid_input`: the runtime itself refused the
+            input (a size it cannot produce, a prompt it rejects).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: The runtime failed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -922,7 +1098,7 @@ components:
 
     RequestKind:
       type: string
-      enum: [chat, completion, embedding, decision]
+      enum: [chat, completion, embedding, decision, speech, image]
       description: What the request asks of the model.
 
     RequestOrigin:
@@ -963,7 +1139,8 @@ components:
           type: integer
           description: >-
             Tokens generated so far (reasoning included). Always 0 for
-            embeddings and decisions, which generate nothing.
+            embeddings, decisions, speech and images, which generate no
+            tokens.
 
     FinishedRequest:
       type: object
@@ -985,7 +1162,8 @@ components:
           type: integer
           description: >-
             Generated tokens: the runtime's usage figure, or the count
-            streamed before a cancellation. 0 for embeddings and decisions.
+            streamed before a cancellation. 0 for embeddings, decisions,
+            speech and images.
         outcome: { $ref: "#/components/schemas/RequestOutcome" }
 
     ModelActivity:
@@ -996,8 +1174,8 @@ components:
         model: { type: string }
         kind:
           type: string
-          enum: [chat, embedding, decision]
-          description: What the model is for (catalog flags).
+          enum: [chat, embedding, decision, speech, image]
+          description: What the model is for (the catalog's `kind`).
         inflight:
           type: integer
           description: Requests this model's runtime is serving right now.
@@ -1099,6 +1277,30 @@ components:
             against the budget and loads re-download it.
         loaded: { type: boolean }
         default: { type: boolean }
+        kind:
+          type: string
+          description: >
+            What the model is for: chat | embedding | decision | speech |
+            image. From the loaded model, else from the catalog; absent
+            for a model that is neither loaded nor in the catalog.
+        voices:
+          type: array
+          items: { type: string }
+          description: A speech model's voices (`voice` of `POST /v1/audio/speech`).
+        formats:
+          type: array
+          items: { type: string }
+          description: >
+            The formats the model produces: a speech model's
+            `response_format` values (of wav, pcm, mp3, opus, flac), an
+            image model's `output_format` values (of png, jpeg).
+        sizes:
+          type: array
+          items: { type: string }
+          description: An image model's sizes, each `<width>x<height>`.
+        default_size:
+          type: string
+          description: The size an image request gets when it names none.
         image_input:
           type: boolean
           description: >
@@ -1118,10 +1320,13 @@ components:
           description: >
             Present while loaded: requests the model serves at once right
             now. For a chat model it moves between `min_concurrent` and
-            `max_concurrent` with demand.
+            `max_concurrent` with demand; a speech or image model serves
+            one at a time.
         context_per_slot:
           type: integer
-          description: Present while loaded; tokens of context each request gets.
+          description: >
+            Present while loaded; tokens of context each request gets.
+            Absent for a speech or image model, which has no context.
         idle_since:
           type: string
           format: date-time
@@ -1154,10 +1359,12 @@ components:
           type: integer
           description: >
             Files in the artifact: the GGUF shards of a sharded model plus
-            its mmproj sidecar when it has one. Present only for such
-            multi-file models (a plain single-file model omits it). They
-            live in `<models dir>/<id>/` under their upstream names;
-            `path` is the first shard.
+            its mmproj sidecar when it has one, or a speech or image
+            model's main file plus its files by role (voices, VAE, text
+            encoders). Present only for such models (a plain single-file
+            model omits it). They live in `<models dir>/<id>/` under
+            their upstream names; `path` is the first shard, or the main
+            file.
         parts_done:
           type: integer
           description: >
@@ -1205,7 +1412,7 @@ components:
       required:
         [id, family, params_b, quant, sha256, min_vram_mb, min_ram_mb,
          license, artifact_url, size_bytes, payout_class, context_length,
-         embeddings, decision, installed, loaded, default]
+         embeddings, decision, kind, runtime, installed, loaded, default]
       properties:
         id: { type: string }
         display_name:
@@ -1232,6 +1439,33 @@ components:
           description: >-
             A typed decision model: served by `POST /v1/systemone`, never
             by the chat endpoints. Mutually exclusive with `embeddings`.
+        kind:
+          type: string
+          description: >-
+            What the model is for: chat | embedding | decision | speech |
+            image. A catalog newer than this daemon may carry a kind it
+            does not know; such a model cannot be loaded here.
+        runtime:
+          type: string
+          description: >-
+            The runtime family that serves the model: `llamacpp`, or a
+            media runtime. A model can be loaded only when the family is
+            enabled on this node (`runtime.families.<name>`).
+        voices:
+          type: array
+          items: { type: string }
+          description: A speech model's voices.
+        formats:
+          type: array
+          items: { type: string }
+          description: The formats a speech or image model produces.
+        sizes:
+          type: array
+          items: { type: string }
+          description: An image model's sizes, each `<width>x<height>`.
+        default_size:
+          type: string
+          description: The size an image request gets when it names none.
         installed: { type: boolean }
         state:
           type: string
@@ -1252,8 +1486,10 @@ components:
         parts_total:
           type: integer
           description: >
-            Files in the artifact (GGUF shards plus mmproj); present only
-            for multi-file models. `size_bytes` is already their sum.
+            Files in the artifact (GGUF shards plus mmproj, or a media
+            model's main file plus its files by role); present only for
+            multi-file models. `size_bytes` is the shards' or the main
+            file's; mmproj and files by role come on top.
         parts_done:
           type: integer
           description: >
@@ -1894,3 +2130,101 @@ components:
           type: integer
           enum: [0]
           description: "Always 0: a decision model generates no tokens."
+
+    # ---- media output (POST /v1/audio/speech, POST /v1/images/generations) ----
+
+    SpeechRequest:
+      type: object
+      required: [model, input, voice]
+      properties:
+        model:
+          type: string
+          description: A speech model (catalog id, manifest id or `flock/<id>`).
+        input:
+          type: string
+          description: The text to speak, 1 to 4096 Unicode code points.
+        voice:
+          type: string
+          description: One of the model's voices (`GET /v1/models`).
+        response_format:
+          type: string
+          enum: [wav, pcm, mp3, opus, flac]
+          description: >-
+            One of the formats the model produces. Default: `mp3` when the
+            model produces it, else `wav`. `pcm` is 16-bit little-endian
+            mono at the model's sample rate.
+        speed:
+          type: number
+          format: double
+          minimum: 0.25
+          maximum: 4.0
+          default: 1.0
+
+    ImageGenerationRequest:
+      type: object
+      required: [model, prompt]
+      properties:
+        model:
+          type: string
+          description: An image model (catalog id, manifest id or `flock/<id>`).
+        prompt:
+          type: string
+          description: 1 to 4000 Unicode code points.
+        size:
+          type: string
+          description: >-
+            `<width>x<height>`, one of the model's sizes. Default: the
+            model's `default_size`.
+        n:
+          type: integer
+          enum: [1]
+          description: One image per request.
+        response_format:
+          type: string
+          enum: [b64_json]
+          description: The image comes back by value; `url` is refused.
+        seed:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Extension: the generation seed. Omitted (or 0), one is picked;
+            either way the response says which was used.
+        negative_prompt:
+          type: string
+          description: Extension.
+        output_format:
+          type: string
+          enum: [png, jpeg]
+          default: png
+          description: One of the formats the model produces.
+
+    ImageGenerationResponse:
+      type: object
+      required: [created, data, seed, usage]
+      properties:
+        created:
+          type: integer
+          format: int64
+          description: Unix time.
+        data:
+          type: array
+          description: Exactly one image.
+          items:
+            type: object
+            required: [b64_json]
+            properties:
+              b64_json: { type: string, description: "The image file, base64." }
+        seed:
+          type: integer
+          format: int64
+          description: The seed the image was generated with.
+        usage:
+          type: object
+          required: [images, megapixels]
+          properties:
+            images: { type: integer }
+            megapixels:
+              type: number
+              format: double
+              description: width × height / 1e6, to two decimals.

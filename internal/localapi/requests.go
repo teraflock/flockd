@@ -23,6 +23,10 @@ func (s *Server) nodeActivity(now time.Time) gen.NodeActivity {
 	for _, m := range s.deps.Engine.Models() {
 		row := gen.ModelActivity{Model: m.Spec.ID, Kind: gen.ModelActivityKindChat, InflightByKind: map[string]int{}}
 		switch {
+		case m.Spec.Speech != nil:
+			row.Kind = gen.ModelActivityKindSpeech
+		case m.Spec.Image != nil:
+			row.Kind = gen.ModelActivityKindImage
 		case m.Spec.Decision:
 			row.Kind = gen.ModelActivityKindDecision
 		case m.Spec.Embeddings:

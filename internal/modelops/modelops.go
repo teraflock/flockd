@@ -184,6 +184,15 @@ func (s *Service) Catalog(ctx context.Context, refresh bool) (*models.Catalog, e
 	return c, nil
 }
 
+// CachedCatalog is the catalog as last fetched, without fetching: nil
+// before the first fetch. For readers that must not wait on the catalog
+// host (model listings).
+func (s *Service) CachedCatalog() *models.Catalog {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.catalog
+}
+
 // sameCatalog reports whether two catalogs list the same artifacts.
 func sameCatalog(a, b *models.Catalog) bool {
 	if len(a.Models) != len(b.Models) {
