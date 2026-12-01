@@ -777,7 +777,7 @@ func TestAssignmentForAFamilyTheNodeDoesNotHaveIsDeclined(t *testing.T) {
 func TestMediaAssignmentNeedsTheNodesOwnDescription(t *testing.T) {
 	h := newHarness(t, 0, map[string][]byte{"voice": []byte("onnx weights")})
 	spec := h.spec("voice")
-	spec.Kind, spec.Runtime = typesv1.ModelKind_MODEL_KIND_SPEECH, "kokoro"
+	spec.Kind = typesv1.ModelKind_MODEL_KIND_SPEECH
 	h.svc.Apply(context.Background(), assignMsg(spec))
 	waitFor(t, "voice declined", func() bool { return len(h.rep.states("voice")) == 1 })
 	p, _ := h.svc.Get("voice")

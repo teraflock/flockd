@@ -207,7 +207,11 @@ func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec
 		baseURL: url,
 		client:  &http.Client{}, // no timeout: streams are long-lived; ctx governs
 	}
-	inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
+	// A speech model may ship its second file in the projector's slot;
+	// that makes it no vision model.
+	if m.Speech == nil {
+		inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
+	}
 	return inst, nil
 }
 
@@ -250,6 +254,9 @@ func probeVision(ctx context.Context, baseURL string, mmproj bool, log *slog.Log
 
 // serverArgs is llama-server's command line for a model.
 func (a *Adapter) serverArgs(m rt.ModelSpec, res rt.ResourceBudget, port int) []string {
+	if m.Speech != nil {
+		return a.speechArgs(m, res, port)
+	}
 	// Admission plans slots and total context together from the memory
 	// budget (memory.PlanContext, flockd#46); a caller that did not plan
 	// (tests, tera's preflight) gets the pre-plan behaviour.
@@ -390,11 +397,13 @@ func buildTag(buildID string) (tag int, ok bool) {
 // llama_server_path) is not refused: the daemon cannot know, and the
 // load itself fails on a binary that is too old (unknown architecture).
 func checkBuildSupports(buildID string, m rt.ModelSpec) error {
-	if m.Media() {
-		// A catalog entry that names no runtime (or names llamacpp) for a
-		// speech or image model: llama-server cannot load it, whatever
-		// the build.
-		return fmt.Errorf("%w: %s is a %s model, which llama.cpp does not serve", rt.ErrUnsupportedModel, m.ID, m.ServedKind())
+	switch {
+	case m.Image != nil:
+		// A catalog entry that names no runtime (or names llamacpp) for
+		// an image model: llama-server cannot load it, whatever the build.
+		return fmt.Errorf("%w: %s is an image model, which llama.cpp does not serve", rt.ErrUnsupportedModel, m.ID)
+	case m.Speech != nil:
+		return checkSpeechBuild(buildID, m, MinSpeechTag)
 	}
 	if !m.Decision {
 		return nil
@@ -411,10 +420,10 @@ func checkBuildSupports(buildID string, m rt.ModelSpec) error {
 // can serve m, so a decision model is refused before anything is
 // downloaded when the build predates decision support.
 func (a *Adapter) SupportsModel(ctx context.Context, m rt.ModelSpec) error {
-	if m.Media() {
+	if m.Image != nil {
 		return checkBuildSupports("", m)
 	}
-	if !m.Decision {
+	if !m.Decision && m.Speech == nil {
 		return nil
 	}
 	sel, err := a.Fetcher.EnsureSelection(ctx, a.chain()...)
@@ -444,6 +453,8 @@ func (i *instance) ImageInput() bool { return i.vision }
 
 func (i *instance) Complete(ctx context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
 	switch req.Kind {
+	case rt.KindSpeech:
+		return i.speak(ctx, req.Speech)
 	case rt.KindEmbedding:
 		return i.embed(ctx, req)
 	case rt.KindDecision:

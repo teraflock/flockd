@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -517,6 +516,3 @@ func (i *instance) RuntimeBuildID() string { return i.buildID }
 
 // RuntimeFamily implements runtime.FamilyIdentified.
 func (i *instance) RuntimeFamily() string { return i.desc.Family }
-
-// errNoData is a 200 answer that carried nothing.
-var errNoData = errors.New("the runtime answered with no data")

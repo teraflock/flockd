@@ -22,7 +22,7 @@ import (
 
 // Runtime families (proto design note 2026-11-30-media-output). A node
 // runs llama.cpp and whichever further families its config enables
-// ([runtime.families.<name>]): the runtimes that serve speech and image
+// ([runtime.families.<name>]): today the runtime that serves image
 // models. Each is an adapter in one registry, which loads a model with
 // the adapter of the model's family; the node tells the coordinator which
 // families it can run, and a model is only placed where its family is.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,11 +42,11 @@ func TestCapabilityListsEveryFamilyAndKeepsTheLlamaBuild(t *testing.T) {
 	setRuntimeBuild(hw, rt.FamilyLlamaCpp, "llamacpp-b11382-3")
 	advertiseFamilies(context.Background(), hw, map[string]fixedResolver{
 		"sdcpp":  {id: "sdcpp-1163-1"},
-		"kokoro": {id: "kokoro-0.1-1"},
+		"tts":    {id: "tts-0.1-1"},
 		"absent": {err: errors.New("absent: manifest x has no build for this platform")},
 	}, time.Second, discardLog())
 
-	if got := runtimesOf(hw); got != "kokoro=kokoro-0.1-1 llamacpp=llamacpp-b11382-3 sdcpp=sdcpp-1163-1" {
+	if got := runtimesOf(hw); got != "llamacpp=llamacpp-b11382-3 sdcpp=sdcpp-1163-1 tts=tts-0.1-1" {
 		t.Errorf("runtimes = %s, want the three that resolve (a family with no build is not advertised)", got)
 	}
 	if hw.GetRuntimeBuildId() != "llamacpp-b11382-3" {
@@ -53,7 +54,7 @@ func TestCapabilityListsEveryFamilyAndKeepsTheLlamaBuild(t *testing.T) {
 	}
 	// A newer llama.cpp build replaces its entry; nothing is duplicated.
 	setRuntimeBuild(hw, rt.FamilyLlamaCpp, "llamacpp-b11400-1")
-	if got := runtimesOf(hw); got != "kokoro=kokoro-0.1-1 llamacpp=llamacpp-b11400-1 sdcpp=sdcpp-1163-1" || hw.GetRuntimeBuildId() != "llamacpp-b11400-1" {
+	if got := runtimesOf(hw); got != "llamacpp=llamacpp-b11400-1 sdcpp=sdcpp-1163-1 tts=tts-0.1-1" || hw.GetRuntimeBuildId() != "llamacpp-b11400-1" {
 		t.Errorf("after an update: %s / %q", got, hw.GetRuntimeBuildId())
 	}
 	// The snapshot is a copy: a later change does not reach it.
@@ -92,22 +93,27 @@ func TestMediaAdaptersFromConfig(t *testing.T) {
 	cfg.DataDir = t.TempDir()
 	cfg.Runtime.Families = map[string]config.RuntimeFamily{"nope": {}}
 	if _, err := mediaAdapters(cfg, &typesv1.CapabilityProfile{}, nil, discardLog()); err == nil ||
-		!strings.Contains(err.Error(), "runtime.families.nope") || !strings.Contains(err.Error(), "kokoro, sdcpp") {
+		!strings.Contains(err.Error(), "runtime.families.nope") || !strings.Contains(err.Error(), "it knows: sdcpp") {
 		t.Fatalf("err = %v, want the unknown family and the known ones", err)
 	}
 
-	cfg.Runtime.Families = map[string]config.RuntimeFamily{"kokoro": {}, "sdcpp": {BinaryPath: "/opt/sd/sd-server"}}
+	// With an empty table: the family's own manifest, signatures required.
+	cfg.Runtime.Families = map[string]config.RuntimeFamily{"sdcpp": {}}
 	got, err := mediaAdapters(cfg, &typesv1.CapabilityProfile{}, nil, discardLog())
-	if err != nil || len(got) != 2 {
+	if err != nil || len(got) != 1 {
 		t.Fatalf("adapters %v, %v", got, err)
 	}
-	k, s := got["kokoro"].Fetcher, got["sdcpp"].Fetcher
-	if k.Family != "kokoro" || k.Binary != "koko" || k.BinaryPath != "" || !k.RequireSignature ||
-		k.ManifestURL != "https://teraflock-downloads.s3.amazonaws.com/runtimes/kokoro/manifest.json" {
-		t.Errorf("kokoro fetcher: %+v", k)
+	f := got["sdcpp"].Fetcher
+	if f.Family != "sdcpp" || f.Binary != "sd-server" || f.BinaryPath != "" || !f.RequireSignature ||
+		f.ManifestURL != "https://teraflock-downloads.s3.amazonaws.com/runtimes/sdcpp/manifest.json" ||
+		f.CacheDir != filepath.Join(cfg.DataDir, "runtimes") {
+		t.Errorf("sdcpp fetcher: %+v", f)
 	}
-	if s.Family != "sdcpp" || s.Binary != "sd-server" || s.BinaryPath != "/opt/sd/sd-server" {
-		t.Errorf("sdcpp fetcher: %+v", s)
+	// With a local binary: that one, nothing fetched.
+	cfg.Runtime.Families = map[string]config.RuntimeFamily{"sdcpp": {BinaryPath: "/opt/sd/sd-server"}}
+	got, err = mediaAdapters(cfg, &typesv1.CapabilityProfile{}, nil, discardLog())
+	if err != nil || got["sdcpp"].Fetcher.BinaryPath != "/opt/sd/sd-server" {
+		t.Errorf("sdcpp with a local binary: %+v, %v", got["sdcpp"], err)
 	}
 }
 

@@ -94,7 +94,7 @@ func imageFromResponse(raw []byte, req *rt.ImageRequest) ([]byte, error) {
 		return nil, fmt.Errorf("the runtime's answer is not JSON: %w", err)
 	}
 	if len(out.Data) == 0 || out.Data[0].B64 == "" {
-		return nil, errNoData
+		return nil, rt.ErrNoMediaData
 	}
 	return imageFromBase64(out.Data[0].B64, req)
 }
@@ -102,7 +102,7 @@ func imageFromResponse(raw []byte, req *rt.ImageRequest) ([]byte, error) {
 // imageFromBase64 is imageFromResponse for the base64 file itself.
 func imageFromBase64(b64 string, req *rt.ImageRequest) ([]byte, error) {
 	if b64 == "" {
-		return nil, errNoData
+		return nil, rt.ErrNoMediaData
 	}
 	// Some servers answer with a data: URL in b64_json.
 	if rest, ok := strings.CutPrefix(b64, "data:"); ok {

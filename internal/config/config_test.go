@@ -435,7 +435,7 @@ data_dir = "` + filepath.ToSlash(dir) + `"
 [runtime]
 mock_image_delay = "250ms"
 
-[runtime.families.kokoro]
+[runtime.families.tts]
 
 [runtime.families.sdcpp]
 binary_path = "/opt/sd/sd-server"
@@ -453,10 +453,10 @@ artifact_manifest_url = "https://builds.example.test/other/manifest.json"
 	}
 	fams := cfg.Runtime.Families
 	if len(fams) != 4 {
-		t.Fatalf("families = %+v, want kokoro (an empty table enables it), sdcpp, other and fromenv", fams)
+		t.Fatalf("families = %+v, want tts (an empty table enables it), sdcpp, other and fromenv", fams)
 	}
-	if _, ok := fams["kokoro"]; !ok {
-		t.Error("an empty [runtime.families.kokoro] table did not enable the family")
+	if _, ok := fams["tts"]; !ok {
+		t.Error("an empty [runtime.families.tts] table did not enable the family")
 	}
 	if fams["sdcpp"].BinaryPath != "/opt/sd/sd-server" || fams["fromenv"].BinaryPath != "/opt/env/server" {
 		t.Errorf("binary paths: %+v", fams)
@@ -468,9 +468,9 @@ artifact_manifest_url = "https://builds.example.test/other/manifest.json"
 	// The manifest of a family is published beside llama.cpp's unless
 	// the family names its own.
 	for name, want := range map[string]string{
-		"kokoro": "https://teraflock-downloads.s3.amazonaws.com/runtimes/kokoro/manifest.json",
-		"sdcpp":  "https://teraflock-downloads.s3.amazonaws.com/runtimes/sdcpp/manifest.json",
-		"other":  "https://builds.example.test/other/manifest.json",
+		"tts":   "https://teraflock-downloads.s3.amazonaws.com/runtimes/tts/manifest.json",
+		"sdcpp": "https://teraflock-downloads.s3.amazonaws.com/runtimes/sdcpp/manifest.json",
+		"other": "https://builds.example.test/other/manifest.json",
 	} {
 		if got := cfg.Runtime.FamilyManifestURL(name); got != want {
 			t.Errorf("manifest URL of %s = %q, want %q", name, got, want)
@@ -480,7 +480,7 @@ artifact_manifest_url = "https://builds.example.test/other/manifest.json"
 	// to derive from.
 	custom := cfg.Runtime
 	custom.ArtifactManifestURL = "https://internal.example.test/llama-builds.json"
-	if got := custom.FamilyManifestURL("kokoro"); got != "" {
+	if got := custom.FamilyManifestURL("tts"); got != "" {
 		t.Errorf("derived %q from a manifest URL of another shape", got)
 	}
 	if got := custom.FamilyManifestURL("other"); got != "https://builds.example.test/other/manifest.json" {
@@ -497,7 +497,7 @@ func TestRuntimeFamilyNamesAreValidated(t *testing.T) {
 		}
 	}
 	cfg := Default()
-	cfg.Runtime.Families = map[string]RuntimeFamily{"kokoro": {}, "sd-cpp_2": {}}
+	cfg.Runtime.Families = map[string]RuntimeFamily{"tts": {}, "sd-cpp_2": {}}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("valid names refused: %v", err)
 	}

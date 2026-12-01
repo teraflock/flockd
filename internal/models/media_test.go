@@ -28,7 +28,6 @@ models:
   - id: kokoro-82m-fp32
     quant: FP32
     kind: speech
-    runtime: kokoro
     sha256: bbbb
     artifact_url: https://example.test/kokoro/kokoro-v1.0.onnx
     size_bytes: 1000
@@ -80,8 +79,8 @@ func TestCatalogMediaFields(t *testing.T) {
 	if chat.ServedKind() != KindChat || chat.RuntimeFamily() != "llamacpp" || chat.Media() || chat.Usable() != nil {
 		t.Errorf("an entry from before the fields: kind %q runtime %q usable %v", chat.ServedKind(), chat.RuntimeFamily(), chat.Usable())
 	}
-	if voice.ServedKind() != KindSpeech || voice.RuntimeFamily() != "kokoro" || !voice.Media() || voice.Usable() != nil {
-		t.Errorf("speech entry: kind %q runtime %q usable %v", voice.ServedKind(), voice.RuntimeFamily(), voice.Usable())
+	if voice.ServedKind() != KindSpeech || voice.RuntimeFamily() != "llamacpp" || !voice.Media() || voice.Usable() != nil {
+		t.Errorf("speech entry (no runtime named: llama.cpp serves it): kind %q runtime %q usable %v", voice.ServedKind(), voice.RuntimeFamily(), voice.Usable())
 	}
 	sm := voice.SpeechModel()
 	if sm == nil || strings.Join(sm.Voices, ",") != "af_heart,af_bella,am_adam" || strings.Join(sm.Formats, ",") != "wav,pcm" || sm.SampleRate != 24000 {

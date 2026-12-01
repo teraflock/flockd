@@ -332,7 +332,7 @@ func TestModelSpecKinds(t *testing.T) {
 			t.Errorf("%s: Media = %v", spec.ID, spec.Media())
 		}
 	}
-	if (ModelSpec{}).RuntimeFamily() != FamilyLlamaCpp || (ModelSpec{Runtime: "kokoro"}).RuntimeFamily() != "kokoro" {
+	if (ModelSpec{}).RuntimeFamily() != FamilyLlamaCpp || (ModelSpec{Runtime: "tts"}).RuntimeFamily() != "tts" {
 		t.Error("a model that names no runtime is llama.cpp's; one that names one is that family's")
 	}
 	spec := ModelSpec{Files: []ModelFile{{Role: "vae", Path: "/m/ae.safetensors"}}}
@@ -357,20 +357,20 @@ func (f *fakeRuntime) SupportsModel(context.Context, ModelSpec) error { return f
 // A model is loaded by the adapter of its family; one that names none is
 // llama.cpp's.
 func TestRegistryLoadsByFamily(t *testing.T) {
-	llama, kokoro := &fakeRuntime{}, &fakeRuntime{}
+	llama, tts := &fakeRuntime{}, &fakeRuntime{}
 	reg := NewRegistry()
 	reg.Register(FamilyLlamaCpp, llama)
-	reg.Register("kokoro", kokoro)
+	reg.Register("tts", tts)
 
-	for _, spec := range []ModelSpec{{ID: "chat"}, {ID: "voice", Runtime: "kokoro"}, {ID: "explicit", Runtime: "llamacpp"}} {
+	for _, spec := range []ModelSpec{{ID: "chat"}, {ID: "voice", Runtime: "tts"}, {ID: "explicit", Runtime: "llamacpp"}} {
 		if _, err := reg.Load(context.Background(), spec, ResourceBudget{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if strings.Join(llama.loaded, ",") != "chat,explicit" || strings.Join(kokoro.loaded, ",") != "voice" {
-		t.Errorf("llamacpp loaded %v, kokoro loaded %v", llama.loaded, kokoro.loaded)
+	if strings.Join(llama.loaded, ",") != "chat,explicit" || strings.Join(tts.loaded, ",") != "voice" {
+		t.Errorf("llamacpp loaded %v, tts loaded %v", llama.loaded, tts.loaded)
 	}
-	if got := strings.Join(reg.Families(), ","); got != "kokoro,llamacpp" {
+	if got := strings.Join(reg.Families(), ","); got != "llamacpp,tts" {
 		t.Errorf("families = %s", got)
 	}
 }

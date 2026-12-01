@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,39 +22,20 @@ import (
 )
 
 // The families the daemon knows are registered under the names the
-// catalog uses. kokoro is still provisional and says so; its command line
-// carries the model and its voices file (flag names are its spike's to
-// confirm and are not pinned here).
+// catalog uses. Today that is one: image generation. No speech family is
+// registered (llama.cpp serves speech models itself).
 func TestKnownFamilies(t *testing.T) {
-	if got := Families(); !slices.Equal(got, []string{"kokoro", "sdcpp"}) {
+	if got := Families(); !slices.Equal(got, []string{"sdcpp"}) {
 		t.Fatalf("families = %v", got)
 	}
-	if _, ok := Lookup("llamacpp"); ok {
-		t.Error("llama.cpp is not a media family")
-	}
-	k, _ := Lookup("kokoro")
-	sd, _ := Lookup("sdcpp")
-	if !k.Provisional || sd.Provisional {
-		t.Errorf("provisional: kokoro %v (want true: its spike has not reported), sdcpp %v", k.Provisional, sd.Provisional)
-	}
-	if !k.serves(rt.KindSpeech) || k.serves(rt.KindImage) || !sd.serves(rt.KindImage) || sd.serves(rt.KindSpeech) {
-		t.Errorf("kinds: kokoro %v, sdcpp %v", k.Kinds, sd.Kinds)
-	}
-
-	voice := rt.ModelSpec{ID: "kokoro-82m", Path: "/m/kokoro.onnx", Speech: &rt.SpeechModel{},
-		Files: []rt.ModelFile{{Role: RoleVoices, Path: "/m/voices.bin"}}}
-	args, err := k.Args(Launch{Model: voice, Host: "127.0.0.1", Port: 4321})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"/m/kokoro.onnx", "/m/voices.bin", "127.0.0.1", "4321"} {
-		if !slices.Contains(args, want) {
-			t.Errorf("kokoro args %v do not carry %s", args, want)
+	for _, not := range []string{"llamacpp", "kokoro", "mock"} {
+		if _, ok := Lookup(not); ok {
+			t.Errorf("%s is registered as a media family", not)
 		}
 	}
-	voice.Files = nil
-	if _, err := k.Args(Launch{Model: voice, Host: "127.0.0.1", Port: 1}); err == nil || !strings.Contains(err.Error(), "voices") {
-		t.Errorf("kokoro without its voices file: err = %v", err)
+	sd, _ := Lookup("sdcpp")
+	if sd.Provisional || !sd.serves(rt.KindImage) || sd.serves(rt.KindSpeech) {
+		t.Errorf("sdcpp: provisional %v, kinds %v", sd.Provisional, sd.Kinds)
 	}
 }
 

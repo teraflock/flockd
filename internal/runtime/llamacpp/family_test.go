@@ -17,8 +17,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	rt "github.com/teraflock/flockd/internal/runtime"
 )
 
 // The Fetcher for a runtime family other than llama.cpp: the same
@@ -87,8 +85,8 @@ func sha256Hex(b []byte) string {
 }
 
 func TestFamilyFetcherUnpacksItsOwnBinaryAndSidecars(t *testing.T) {
-	tarball := familyTarball(t, "koko", map[string]string{
-		exeName("koko"):          "#!/bin/sh\necho fake koko\n",
+	tarball := familyTarball(t, "tts-server", map[string]string{
+		exeName("tts-server"):    "#!/bin/sh\necho fake tts-server\n",
 		"libonnxruntime.so.1.20": "lib",
 		"LICENSE-APACHE":         "Apache-2.0",
 		"BUILDINFO":              "tag=test\n",
@@ -96,25 +94,25 @@ func TestFamilyFetcherUnpacksItsOwnBinaryAndSidecars(t *testing.T) {
 		exeName("llama-server"):  "another family's binary",
 		"libsomething-else.so":   "not a sidecar of this family",
 	})
-	manifestURL, downloads := serveFamily(t, "kokoro", "kokoro-0.1-1", tarball, sha256Hex(tarball), nil)
-	if !strings.HasSuffix(manifestURL, "/runtimes/kokoro/manifest.json") {
+	manifestURL, downloads := serveFamily(t, "tts", "tts-0.1-1", tarball, sha256Hex(tarball), nil)
+	if !strings.HasSuffix(manifestURL, "/runtimes/tts/manifest.json") {
 		t.Fatalf("fixture manifest URL %s", manifestURL)
 	}
 
 	cache := t.TempDir()
-	f := &Fetcher{Family: "kokoro", Binary: "koko", Sidecars: []string{"libonnxruntime*"}, ManifestURL: manifestURL, CacheDir: cache}
+	f := &Fetcher{Family: "tts", Binary: "tts-server", Sidecars: []string{"libonnxruntime*"}, ManifestURL: manifestURL, CacheDir: cache}
 	sel, err := f.EnsureSelection(context.Background(), "metal", "cpu")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Under the family's own directory, so a build id can never collide
 	// with a llama.cpp one.
-	dir := filepath.Join(cache, "kokoro", "kokoro-0.1-1")
-	if sel.Path != filepath.Join(dir, exeName("koko")) || sel.BuildID != "kokoro-0.1-1" || sel.Accel != "cpu" {
+	dir := filepath.Join(cache, "tts", "tts-0.1-1")
+	if sel.Path != filepath.Join(dir, exeName("tts-server")) || sel.BuildID != "tts-0.1-1" || sel.Accel != "cpu" {
 		t.Fatalf("selection %+v, want the binary in %s", sel, dir)
 	}
 	for name, want := range map[string]bool{
-		exeName("koko"): true, "libonnxruntime.so.1.20": true, "LICENSE-APACHE": true, "BUILDINFO": true,
+		exeName("tts-server"): true, "libonnxruntime.so.1.20": true, "LICENSE-APACHE": true, "BUILDINFO": true,
 		"README.md": false, exeName("llama-server"): false, "libsomething-else.so": false,
 	} {
 		_, err := os.Stat(filepath.Join(dir, name))
@@ -143,14 +141,14 @@ func TestFamilyFetcherUnpacksItsOwnBinaryAndSidecars(t *testing.T) {
 // daemon advertises a family from the manifest alone and downloads its
 // runtime the first time a model of the family is loaded.
 func TestFamilyFetcherResolvesWithoutDownloading(t *testing.T) {
-	tarball := familyTarball(t, "koko", map[string]string{exeName("koko"): "x"})
-	manifestURL, downloads := serveFamily(t, "kokoro", "kokoro-0.1-1", tarball, sha256Hex(tarball), nil)
-	f := &Fetcher{Family: "kokoro", Binary: "koko", ManifestURL: manifestURL, CacheDir: t.TempDir()}
+	tarball := familyTarball(t, "tts-server", map[string]string{exeName("tts-server"): "x"})
+	manifestURL, downloads := serveFamily(t, "tts", "tts-0.1-1", tarball, sha256Hex(tarball), nil)
+	f := &Fetcher{Family: "tts", Binary: "tts-server", ManifestURL: manifestURL, CacheDir: t.TempDir()}
 	sel, err := f.Resolve(context.Background(), "cpu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sel.BuildID != "kokoro-0.1-1" || sel.Path != "" || *downloads != 0 {
+	if sel.BuildID != "tts-0.1-1" || sel.Path != "" || *downloads != 0 {
 		t.Errorf("Resolve = %+v after %d downloads, want the build id, no path and no download", sel, *downloads)
 	}
 }
@@ -174,51 +172,51 @@ func TestFamilyFetcherRefusesAWrongHash(t *testing.T) {
 // unsigned family build is refused, and a signed one verifies against the
 // pinned key and is stamped as such.
 func TestFamilyFetcherSignaturePolicy(t *testing.T) {
-	tarball := familyTarball(t, "koko", map[string]string{exeName("koko"): "x"})
+	tarball := familyTarball(t, "tts-server", map[string]string{exeName("tts-server"): "x"})
 	priv, keyPEM := newTestKey(t)
 
-	unsigned, _ := serveFamily(t, "kokoro", "kokoro-0.1-1", tarball, sha256Hex(tarball), nil)
-	f := &Fetcher{Family: "kokoro", Binary: "koko", ManifestURL: unsigned, CacheDir: t.TempDir(), SigningKeyPEM: keyPEM, RequireSignature: true}
-	if _, err := f.EnsureSelection(context.Background(), "cpu"); err == nil || !strings.HasPrefix(err.Error(), "kokoro: ") {
+	unsigned, _ := serveFamily(t, "tts", "tts-0.1-1", tarball, sha256Hex(tarball), nil)
+	f := &Fetcher{Family: "tts", Binary: "tts-server", ManifestURL: unsigned, CacheDir: t.TempDir(), SigningKeyPEM: keyPEM, RequireSignature: true}
+	if _, err := f.EnsureSelection(context.Background(), "cpu"); err == nil || !strings.HasPrefix(err.Error(), "tts: ") {
 		t.Fatalf("unsigned build under require_signature: err = %v, want a refusal naming the family", err)
 	}
 
-	signed, _ := serveFamily(t, "kokoro", "kokoro-0.1-1", tarball, sha256Hex(tarball), priv)
+	signed, _ := serveFamily(t, "tts", "tts-0.1-1", tarball, sha256Hex(tarball), priv)
 	cache := t.TempDir()
-	f = &Fetcher{Family: "kokoro", Binary: "koko", ManifestURL: signed, CacheDir: cache, SigningKeyPEM: keyPEM, RequireSignature: true}
+	f = &Fetcher{Family: "tts", Binary: "tts-server", ManifestURL: signed, CacheDir: cache, SigningKeyPEM: keyPEM, RequireSignature: true}
 	if _, err := f.EnsureSelection(context.Background(), "cpu"); err != nil {
 		t.Fatalf("signed build: %v", err)
 	}
-	if got := readTrustStamp(filepath.Join(cache, "kokoro", "kokoro-0.1-1")); got != trustCosign {
+	if got := readTrustStamp(filepath.Join(cache, "tts", "tts-0.1-1")); got != trustCosign {
 		t.Errorf("trust stamp = %q, want %q", got, trustCosign)
 	}
 }
 
 // A tarball without the family's binary is not a build of that family.
 func TestFamilyFetcherNeedsItsBinary(t *testing.T) {
-	tarball := familyTarball(t, "koko", map[string]string{exeName("llama-server"): "x"})
-	manifestURL, _ := serveFamily(t, "kokoro", "kokoro-0.1-1", tarball, sha256Hex(tarball), nil)
-	f := &Fetcher{Family: "kokoro", Binary: "koko", ManifestURL: manifestURL, CacheDir: t.TempDir()}
-	if _, err := f.EnsureSelection(context.Background(), "cpu"); err == nil || !strings.Contains(err.Error(), "no "+exeName("koko")) {
-		t.Fatalf("err = %v, want \"tarball contains no koko\"", err)
+	tarball := familyTarball(t, "tts-server", map[string]string{exeName("llama-server"): "x"})
+	manifestURL, _ := serveFamily(t, "tts", "tts-0.1-1", tarball, sha256Hex(tarball), nil)
+	f := &Fetcher{Family: "tts", Binary: "tts-server", ManifestURL: manifestURL, CacheDir: t.TempDir()}
+	if _, err := f.EnsureSelection(context.Background(), "cpu"); err == nil || !strings.Contains(err.Error(), "no "+exeName("tts-server")) {
+		t.Fatalf("err = %v, want \"tarball contains no tts-server\"", err)
 	}
 }
 
 func TestFamilyFetcherLocalBinaryAndNothingConfigured(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "my-koko")
+	bin := filepath.Join(t.TempDir(), "my-tts-server")
 	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sel, err := (&Fetcher{Family: "kokoro", Binary: "koko", BinaryPath: bin}).EnsureSelection(context.Background(), "cpu")
+	sel, err := (&Fetcher{Family: "tts", Binary: "tts-server", BinaryPath: bin}).EnsureSelection(context.Background(), "cpu")
 	if err != nil || sel.Path != bin || sel.BuildID != "local-binary" {
 		t.Fatalf("local binary: %+v, %v", sel, err)
 	}
-	_, err = (&Fetcher{Family: "kokoro", Binary: "koko", BinaryPath: bin + "-gone"}).EnsureSelection(context.Background(), "cpu")
-	if err == nil || !strings.Contains(err.Error(), "runtime.families.kokoro.binary_path") {
+	_, err = (&Fetcher{Family: "tts", Binary: "tts-server", BinaryPath: bin + "-gone"}).EnsureSelection(context.Background(), "cpu")
+	if err == nil || !strings.Contains(err.Error(), "runtime.families.tts.binary_path") {
 		t.Fatalf("missing local binary: err = %v, want the config key", err)
 	}
-	_, err = (&Fetcher{Family: "kokoro", Binary: "koko"}).EnsureSelection(context.Background(), "cpu")
-	if err == nil || !strings.Contains(err.Error(), "runtime.families.kokoro.artifact_manifest_url") {
+	_, err = (&Fetcher{Family: "tts", Binary: "tts-server"}).EnsureSelection(context.Background(), "cpu")
+	if err == nil || !strings.Contains(err.Error(), "runtime.families.tts.artifact_manifest_url") {
 		t.Fatalf("nothing configured: err = %v, want both config keys", err)
 	}
 }
@@ -234,24 +232,5 @@ func TestFamilyFetcherNoBuildForThisPlatform(t *testing.T) {
 	_, err := (&Fetcher{Family: "sdcpp", Binary: "sd-server", ManifestURL: srv.URL + "/manifest.json"}).Resolve(context.Background(), "cpu")
 	if !errors.Is(err, ErrNoBuild) || !strings.HasPrefix(err.Error(), "sdcpp: ") {
 		t.Fatalf("err = %v, want ErrNoBuild worded for sdcpp", err)
-	}
-}
-
-// A speech or image model whose catalog entry names no runtime (or names
-// llama.cpp) is refused by the llama.cpp adapter itself, before anything
-// is downloaded and whatever the build: llama-server cannot load it.
-func TestLlamaCppDoesNotServeMediaModels(t *testing.T) {
-	a := &Adapter{Fetcher: &Fetcher{BinaryPath: os.Args[0]}}
-	for _, m := range []rt.ModelSpec{rt.MockSpeechSpec(), rt.MockImageSpec()} {
-		err := a.SupportsModel(context.Background(), m)
-		if !errors.Is(err, rt.ErrUnsupportedModel) || !strings.Contains(err.Error(), "llama.cpp does not serve") {
-			t.Errorf("SupportsModel(%s) = %v", m.ID, err)
-		}
-		if _, err := a.Load(context.Background(), m, rt.ResourceBudget{}); !errors.Is(err, rt.ErrUnsupportedModel) {
-			t.Errorf("Load(%s) = %v", m.ID, err)
-		}
-	}
-	if err := a.SupportsModel(context.Background(), rt.ModelSpec{ID: "chat"}); err != nil {
-		t.Errorf("a chat model: %v", err)
 	}
 }

@@ -15,70 +15,26 @@ import (
 	rt "github.com/teraflock/flockd/internal/runtime"
 )
 
-// The two runtime families the first media models run under.
+// The runtime families this daemon can run beyond llama.cpp. A family is
+// only used on a node whose config enables it (runtime.families.<name>),
+// and its name is what the catalog's `runtime` values must match.
 //
 // sdcpp is written from the facts of the hands-on spike on
 // stable-diffusion.cpp's server (sd-server, tag master-1163-0915ceb) and
 // tested against a fake that speaks the same API; the comments say which
 // fact each choice rests on.
 //
-// kokoro IS STILL PROVISIONAL: its spike has not reported, the descriptor
-// is written from the runtime's documentation, and nothing in it has
-// been run against the real binary. Every fact the spike has to confirm
-// is marked "confirm:". The daemon warns when a provisional family is
-// enabled.
-//
-// A family is only used on a node whose config enables it
-// (runtime.families.<name>). The family names are open in the design note
-// ("set when the spikes settle the runtimes"): "kokoro" and "sdcpp" are
-// what the catalog's `runtime` values must match.
+// There is no speech family here. The speech spike ruled out the first
+// candidate (Kokoros' `koko openai`: a GPL-3 component linked in, noise
+// with HTTP 200 on bad input, an upstream that is winding down), and the
+// likely runtime is llama.cpp itself, whose adapter serves a speech
+// model's POST /v1/audio/speech (internal/runtime/llamacpp/speech.go).
+// Should another speech server be chosen after all, it is a Descriptor
+// with Kinds {rt.KindSpeech}: the synchronous speech call is implemented
+// and tested (speech.go, the "fake" family of the tests).
 
 func init() {
-	Register(kokoro())
 	Register(stableDiffusionCpp())
-}
-
-// kokoro is a Kokoro speech server. Candidate: `koko openai` from
-// lucasjinreal/Kokoros (Rust, ONNX Runtime): one ONNX model file plus a
-// voices file, an OpenAI-compatible POST /v1/audio/speech.
-func kokoro() Descriptor {
-	return Descriptor{
-		Family:      "kokoro",
-		Binary:      "koko",
-		Kinds:       []rt.Kind{rt.KindSpeech},
-		Provisional: true,
-		// confirm: whether the release binary links ONNX Runtime
-		// statically or ships it beside the binary, and under which name
-		// per platform.
-		Sidecars: []string{"libonnxruntime*", "onnxruntime*.dll"},
-		Args: func(l Launch) ([]string, error) {
-			voices := l.Model.FilePath(RoleVoices)
-			if voices == "" {
-				return nil, fmt.Errorf("a kokoro model needs a file with role %q", RoleVoices)
-			}
-			// confirm: flag names and that the global flags go before the
-			// subcommand: koko --model <onnx> --data <voices> openai
-			// --ip <host> --port <port>.
-			return []string{
-				"--model", l.Model.Path,
-				"--data", voices,
-				"openai",
-				"--ip", l.Host,
-				"--port", strconv.Itoa(l.Port),
-			}, nil
-		},
-		// confirm: the server has no documented health route. Until a
-		// spike finds one, "it answers at all" is taken as ready, which
-		// is only right if it binds its port after the model is loaded.
-		HealthPath: "/",
-		Healthy:    func(status int, _ []byte) bool { return status < 500 },
-		// confirm: which response_format values it encodes (the catalog's
-		// speech.formats must list exactly those), whether the body is
-		// streamed while it synthesizes, how it refuses an unknown voice
-		// (status and body), and whether it stops synthesizing when the
-		// client disconnects.
-		Cancel: CancelDisconnect,
-	}
 }
 
 // sdModelFiles are the formats sd-server is given. Its loader would also
@@ -272,7 +228,7 @@ func sdState(raw []byte) (JobState, error) {
 		return JobState{Status: JobRunning, Permille: permille}, nil
 	case "completed":
 		if len(job.Result.Images) == 0 {
-			return JobState{}, errNoData
+			return JobState{}, rt.ErrNoMediaData
 		}
 		return JobState{Status: JobDone, Image: job.Result.Images[0].B64}, nil
 	case "failed":
