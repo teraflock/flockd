@@ -57,7 +57,7 @@ func (a *Adapter) Resolve(ctx context.Context) (buildID string, err error) {
 func (a *Adapter) checkKind(m rt.ModelSpec) error {
 	kind := m.MediaKind()
 	if kind == 0 || !a.Desc.serves(kind) {
-		return fmt.Errorf("%s: %s is a %s model, which the %s runtime does not serve", a.Desc.Family, m.ID, m.ServedKind(), a.Desc.Family)
+		return fmt.Errorf("%w: %s is a %s model, which the %s runtime does not serve", rt.ErrUnsupportedModel, m.ID, m.ServedKind(), a.Desc.Family)
 	}
 	return nil
 }

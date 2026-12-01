@@ -298,10 +298,25 @@ func (s *Service) admit(ctx context.Context, spec *typesv1.ModelSpec, stage bool
 	// field.
 	check := entry
 	check.Decision = entry.Decision || spec.GetDecision()
+	// A speech or image model can only be loaded from this node's own
+	// description of it (voices, sizes, the files by role): a catalog
+	// that still lists the id as a plain model would hand its file to
+	// llama-server.
+	if k := spec.GetKind(); (k == typesv1.ModelKind_MODEL_KIND_SPEECH || k == typesv1.ModelKind_MODEL_KIND_IMAGE) && !entry.Media() {
+		s.conclude(id, StateDeclined, "this node's catalog does not describe the model as a speech or image model")
+		return
+	}
 	if err := s.Ops.CheckRuntime(ctx, check); err != nil {
-		if errors.Is(err, rt.ErrRuntimeTooOld) {
+		switch {
+		// The node cannot serve the model and retrying will not change
+		// that: a runtime build that is too old, a runtime family this
+		// node does not have, a kind its family does not serve, a
+		// catalog entry this daemon cannot read. Declined, with the
+		// reason, so the coordinator places it elsewhere.
+		case errors.Is(err, rt.ErrRuntimeTooOld), errors.Is(err, rt.ErrNoRuntimeFamily),
+			errors.Is(err, rt.ErrUnsupportedModel), errors.Is(err, models.ErrUnusableEntry):
 			s.conclude(id, StateDeclined, err.Error())
-		} else {
+		default:
 			s.conclude(id, StateFailed, "runtime unavailable: "+err.Error())
 		}
 		return

@@ -164,17 +164,20 @@ func (m CatalogModel) Usable() error {
 		return fmt.Errorf("%w: %s: %s", ErrUnusableEntry, m.ID, fmt.Sprintf(format, a...))
 	}
 	kind := m.ServedKind()
+	// The flags are only held to a kind the catalog states: an entry from
+	// before the field is whatever its flags say, as it always was.
+	stated := strings.TrimSpace(m.Kind) != ""
 	switch kind {
 	case KindChat:
-		if m.Embeddings || m.Decision {
+		if stated && (m.Embeddings || m.Decision) {
 			return bad("kind is chat but the entry is flagged embeddings or decision")
 		}
 	case KindEmbedding:
-		if !m.Embeddings || m.Decision {
+		if stated && (!m.Embeddings || m.Decision) {
 			return bad("kind is embedding but the embeddings / decision flags disagree")
 		}
 	case KindDecision:
-		if !m.Decision || m.Embeddings {
+		if stated && (!m.Decision || m.Embeddings) {
 			return bad("kind is decision but the embeddings / decision flags disagree")
 		}
 	case KindSpeech, KindImage:

@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	rt "github.com/teraflock/flockd/internal/runtime"
 )
 
 // The Fetcher for a runtime family other than llama.cpp: the same
@@ -232,5 +234,24 @@ func TestFamilyFetcherNoBuildForThisPlatform(t *testing.T) {
 	_, err := (&Fetcher{Family: "sdcpp", Binary: "sd-server", ManifestURL: srv.URL + "/manifest.json"}).Resolve(context.Background(), "cpu")
 	if !errors.Is(err, ErrNoBuild) || !strings.HasPrefix(err.Error(), "sdcpp: ") {
 		t.Fatalf("err = %v, want ErrNoBuild worded for sdcpp", err)
+	}
+}
+
+// A speech or image model whose catalog entry names no runtime (or names
+// llama.cpp) is refused by the llama.cpp adapter itself, before anything
+// is downloaded and whatever the build: llama-server cannot load it.
+func TestLlamaCppDoesNotServeMediaModels(t *testing.T) {
+	a := &Adapter{Fetcher: &Fetcher{BinaryPath: os.Args[0]}}
+	for _, m := range []rt.ModelSpec{rt.MockSpeechSpec(), rt.MockImageSpec()} {
+		err := a.SupportsModel(context.Background(), m)
+		if !errors.Is(err, rt.ErrUnsupportedModel) || !strings.Contains(err.Error(), "llama.cpp does not serve") {
+			t.Errorf("SupportsModel(%s) = %v", m.ID, err)
+		}
+		if _, err := a.Load(context.Background(), m, rt.ResourceBudget{}); !errors.Is(err, rt.ErrUnsupportedModel) {
+			t.Errorf("Load(%s) = %v", m.ID, err)
+		}
+	}
+	if err := a.SupportsModel(context.Background(), rt.ModelSpec{ID: "chat"}); err != nil {
+		t.Errorf("a chat model: %v", err)
 	}
 }

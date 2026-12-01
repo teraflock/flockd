@@ -684,3 +684,107 @@ func TestDecisionAssignmentRefusedOnOldRuntime(t *testing.T) {
 		t.Fatalf("stage reports = %v", st)
 	}
 }
+
+// mediaCatalogHarness is a node whose catalog holds a speech model of a
+// family it runs ("fake"), an image model of one it does not ("sdcpp"),
+// and a plain chat model.
+func mediaCatalogHarness(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t, 0, map[string][]byte{"chat": []byte("gguf chat")})
+	blobs := map[string][]byte{
+		"kokoro-v1.0.onnx": []byte("onnx weights"), "voices-v1.0.bin": []byte("voices"),
+		"flux.safetensors": []byte("diffusion weights"), "ae.safetensors": []byte("vae"),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b, ok := blobs[filepath.Base(r.URL.Path)]; ok {
+			_, _ = w.Write(b)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	pin := func(name string) string {
+		return fmt.Sprintf("%s/%s, sha256: %s, size_bytes: %d", srv.URL, name, shaOf(blobs[name]), len(blobs[name]))
+	}
+	raw, err := os.ReadFile(h.ops.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := string(raw) +
+		"  - {id: voice, kind: speech, runtime: fake, artifact_url: " + pin("kokoro-v1.0.onnx") + ",\n" +
+		"     speech: {voices: [af_heart], formats: [wav], sample_rate: 24000},\n" +
+		"     files: [{role: voices, url: " + pin("voices-v1.0.bin") + "}]}\n" +
+		"  - {id: flux, kind: image, runtime: sdcpp, artifact_url: " + pin("flux.safetensors") + ",\n" +
+		"     image: {sizes: [\"512x512\"], default_size: \"512x512\", steps: 4, formats: [png]},\n" +
+		"     files: [{role: vae, url: " + pin("ae.safetensors") + "}]}\n"
+	if err := os.WriteFile(h.ops.ManifestPath, []byte(cat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.blobs["voice"], h.blobs["flux"] = blobs["kokoro-v1.0.onnx"], blobs["flux.safetensors"]
+	reg := rt.NewRegistry()
+	reg.Register(rt.FamilyLlamaCpp, rt.NewMockRuntime(0))
+	reg.Register("fake", rt.NewMockRuntime(0))
+	h.ops.Loader = reg
+	return h
+}
+
+// A model is placed only where its runtime family runs: an assignment
+// for a family this node does not have is declined with a reason that
+// names the family, and nothing is downloaded for it. A model of a
+// family the node has is fetched with its files by role and loaded.
+func TestAssignmentForAFamilyTheNodeDoesNotHaveIsDeclined(t *testing.T) {
+	h := mediaCatalogHarness(t)
+	voice, flux := h.spec("voice"), h.spec("flux")
+	voice.Kind, voice.Runtime = typesv1.ModelKind_MODEL_KIND_SPEECH, "fake"
+	flux.Kind, flux.Runtime = typesv1.ModelKind_MODEL_KIND_IMAGE, "sdcpp"
+	h.svc.Apply(context.Background(), assignMsg(flux, voice))
+
+	waitFor(t, "flux declined", func() bool { return len(h.rep.states("flux")) == 1 })
+	if st := h.rep.states("flux"); st[0] != StateDeclined {
+		t.Fatalf("flux reports = %v, want declined", st)
+	}
+	p, ok := h.svc.Get("flux")
+	if !ok || !strings.Contains(p.Error, `"sdcpp"`) || !strings.Contains(p.Error, "fake") {
+		t.Fatalf("declined reason = %+v, want the family and what the node runs", p)
+	}
+	h.rep.mu.Lock()
+	reason := h.rep.list[0].GetReason()
+	h.rep.mu.Unlock()
+	if !strings.Contains(reason, "sdcpp") {
+		t.Errorf("reason reported to the coordinator = %q", reason)
+	}
+	if h.svc.Mgr.Has("flux") {
+		t.Fatal("a model the node cannot run was downloaded")
+	}
+
+	waitFor(t, "voice ready", func() bool { return h.loaded("voice") })
+	for _, m := range h.eng.Models() {
+		if m.Spec.ID == "voice" && (m.Spec.Speech == nil || m.Spec.FilePath("voices") == "") {
+			t.Errorf("voice loaded without its description or its voices file: %+v", m.Spec)
+		}
+	}
+	// A stage of the unservable model is declined the same way.
+	h.svc.Apply(context.Background(), &tunnelv1.ModelAssignment{Stage: []*typesv1.ModelSpec{flux}})
+	waitFor(t, "stage declined", func() bool { return len(h.rep.states("flux")) == 2 })
+	if st := h.rep.states("flux"); st[1] != StateDeclined || h.svc.Mgr.Has("flux") {
+		t.Fatalf("stage reports = %v", st)
+	}
+}
+
+// The coordinator says a model is a speech model; this node's catalog
+// still lists the id as a plain model (it predates the media fields).
+// Loading it would hand a non-GGUF file to llama-server: declined.
+func TestMediaAssignmentNeedsTheNodesOwnDescription(t *testing.T) {
+	h := newHarness(t, 0, map[string][]byte{"voice": []byte("onnx weights")})
+	spec := h.spec("voice")
+	spec.Kind, spec.Runtime = typesv1.ModelKind_MODEL_KIND_SPEECH, "kokoro"
+	h.svc.Apply(context.Background(), assignMsg(spec))
+	waitFor(t, "voice declined", func() bool { return len(h.rep.states("voice")) == 1 })
+	p, _ := h.svc.Get("voice")
+	if st := h.rep.states("voice"); st[0] != StateDeclined || !strings.Contains(p.Error, "catalog") {
+		t.Fatalf("reports = %v, reason %q", st, p.Error)
+	}
+	if h.svc.Mgr.Has("voice") || h.loaded("voice") {
+		t.Fatal("the model was downloaded or loaded")
+	}
+}

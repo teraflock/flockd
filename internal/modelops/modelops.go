@@ -448,18 +448,7 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	if o := s.Mgr.Origin(id); o != "" {
 		origin = o
 	}
-	spec := rt.ModelSpec{
-		ID:            pspec.GetId(),
-		Family:        pspec.GetFamily(),
-		Quant:         pspec.GetQuant(),
-		SHA256:        pspec.GetSha256(),
-		Path:          path,
-		MmprojPath:    art.MmprojPath,
-		SizeBytes:     art.SizeBytes,
-		ContextLength: int(pspec.GetContextLength()),
-		Embeddings:    pspec.GetEmbeddings(),
-		Decision:      pspec.GetDecision(),
-	}
+	spec := runtimeSpec(entry, art)
 
 	// Footprint estimate: on-disk size (the store's, then a stat — not
 	// the catalog: a local artifact may differ) at the context the runtime
@@ -494,7 +483,9 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	// planned a 262k-token cache the estimate put at 10 GB and the process
 	// took 27 GB for.
 	arch := ""
-	if meta, err := gguf.ReadMeta(path); err == nil {
+	if spec.Media() {
+		// Not a GGUF, and nothing below applies: see the media branch.
+	} else if meta, err := gguf.ReadMeta(path); err == nil {
 		arch = meta.Architecture
 		in.KVBytesPerToken = meta.KVBytesPerToken()
 		if in.Window <= 0 && meta.ContextLength > 0 {
@@ -511,33 +502,48 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	}
 	// Chat and embedding models start at the slot floor and follow demand
 	// from there up to the ceiling (flockd#54, scale.go); a decision
-	// model keeps its fixed plan.
-	scalable := !spec.Decision
+	// model keeps its fixed plan, and so does a media model.
+	scalable := !spec.Decision && !spec.Media()
 	if scalable {
 		in.Slots = lim.floor(s.Hardware)
 	}
 	base := in // the plan input without the budget: what a resize re-plans from
 	minEstimate := in.EstimateAt(memory.FloorContext(in))
+	// A speech or image model is not planned at all: no context to size,
+	// no KV cache to cost. It is charged the footprint its catalog entry
+	// declares and runs one request at a time (the engine queues the
+	// rest), which is what a diffusion model on one GPU does anyway.
+	if spec.Media() {
+		base = memory.PlanInput{}
+		minEstimate = memory.MediaFootprintMB(int64(pspec.GetMinRamMb()), int64(pspec.GetMinVramMb()), fileBytes, s.Hardware)
+	}
 
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
 	if inst, ok := s.loadedInstance(id); ok {
 		return inst, nil // raced with another loader while downloading
 	}
-	if err := s.admit(ctx, id, minEstimate, asDefault); err != nil {
+	if err := s.admitKind(ctx, id, minEstimate, asDefault, !spec.Media()); err != nil {
 		s.log().Warn("model not loaded: over memory budget", "model", id, "estimate_mb", minEstimate, "err", err)
 		return nil, err
 	}
 	in.BudgetMB, in.UsedMB = s.MemoryBudgetMB(), s.usedMB()
-	plan := memory.PlanContext(in)
+	var plan memory.Plan
+	if spec.Media() {
+		plan = memory.Plan{Slots: mediaSlots, EstimateMB: minEstimate}
+		s.log().Info("media model admitted", "model", id, "kind", spec.ServedKind(), "runtime", spec.RuntimeFamily(),
+			"declared_mb", plan.EstimateMB, "used_mb", in.UsedMB, "budget_mb", in.BudgetMB)
+	} else {
+		plan = memory.PlanContext(in)
+		s.log().Info("context plan", "model", id, "slots", plan.Slots, "ctx_per_slot", plan.CtxPerSlot,
+			"ctx_total", plan.TotalCtx, "kv_kb_per_token", in.KVBytesPerToken/1024,
+			"decision", spec.Decision, "encoder_mb_per_token", in.EncoderMBPerToken, "estimate_mb", plan.EstimateMB,
+			"used_mb", in.UsedMB, "budget_mb", in.BudgetMB, "squeezed", plan.Squeezed)
+	}
 	estimate := plan.EstimateMB
 	res := s.Budget
 	res.MaxConcurrent = lim.slots(s.Hardware)
 	res.Slots, res.ContextTokens = plan.Slots, plan.TotalCtx
-	s.log().Info("context plan", "model", id, "slots", plan.Slots, "ctx_per_slot", plan.CtxPerSlot,
-		"ctx_total", plan.TotalCtx, "kv_kb_per_token", in.KVBytesPerToken/1024,
-		"decision", spec.Decision, "encoder_mb_per_token", in.EncoderMBPerToken, "estimate_mb", estimate,
-		"used_mb", in.UsedMB, "budget_mb", in.BudgetMB, "squeezed", plan.Squeezed)
 	// Starting the runtime reads the weights into memory and warms the
 	// GPU with no request in sight: make that visible (live activity view,
 	// `models_changed {change: loading}`) for as long as it takes.
@@ -562,7 +568,7 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 	}
 	s.loads[id] = &loadInfo{Origin: origin, EstimateMB: estimate, LoadedAt: time.Now(), VRAMSeq: s.vramSampleSeq,
 		Limits: lim, Slots: plan.Slots, CtxPerSlot: plan.CtxPerSlot,
-		Spec: spec, Plan: base, Scalable: scalable, Resized: time.Now()}
+		Spec: spec, Plan: base, Scalable: scalable, Fixed: spec.Media(), Resized: time.Now()}
 	s.mu.Unlock()
 	s.Eng.RegisterSlots(spec, inst, plan.Slots)
 	if s.OnLoaded != nil {
@@ -583,12 +589,51 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 // error wrapping rt.ErrRuntimeTooOld for a decision model on a llama.cpp
 // build that predates decision support (the reason names both builds),
 // and nil when the loader cannot tell (mock, an operator's own binary).
+//
+// It also refuses, before any download: an entry this daemon cannot serve
+// as the catalog writes it (models.ErrUnusableEntry), a model whose
+// runtime family this node does not have (rt.ErrNoRuntimeFamily), and one
+// its family does not serve (rt.ErrUnsupportedModel).
 func (s *Service) CheckRuntime(ctx context.Context, m models.CatalogModel) error {
+	if err := m.Usable(); err != nil {
+		return err
+	}
 	sup, ok := s.Loader.(rt.ModelSupporter)
 	if !ok {
 		return nil
 	}
-	return sup.SupportsModel(ctx, rt.ModelSpec{ID: m.ID, Embeddings: m.Embeddings, Decision: m.Decision})
+	return sup.SupportsModel(ctx, runtimeSpec(m, models.Artifact{}))
+}
+
+// mediaSlots is how many requests a speech or image model runs at once.
+// One: the runtimes behind these kinds work on one generation at a time,
+// and a second one waits at the engine's gate, where it is visible as
+// demand, instead of inside the runtime.
+const mediaSlots = 1
+
+// runtimeSpec is the runtime's view of a catalog entry whose files are at
+// art (zero for a model not on disk yet: enough to ask a runtime whether
+// it serves the model).
+func runtimeSpec(m models.CatalogModel, art models.Artifact) rt.ModelSpec {
+	spec := rt.ModelSpec{
+		ID:            m.ID,
+		Family:        m.Family,
+		Quant:         m.Quant,
+		SHA256:        m.SHA256,
+		Path:          art.Path,
+		MmprojPath:    art.MmprojPath,
+		SizeBytes:     art.SizeBytes,
+		ContextLength: int(m.ContextLength),
+		Embeddings:    m.Embeddings,
+		Decision:      m.Decision,
+		Runtime:       m.Runtime,
+		Speech:        m.SpeechModel(),
+		Image:         m.ImageModel(),
+	}
+	for _, f := range art.Files {
+		spec.Files = append(spec.Files, rt.ModelFile{Role: f.Role, Path: f.Path})
+	}
+	return spec
 }
 
 // PlanLimits are the operator's inputs to the context plan: the slot
@@ -677,7 +722,7 @@ func (s *Service) Layouts() map[string]Layout {
 	defer s.mu.Unlock()
 	out := make(map[string]Layout, len(s.loads))
 	for id, li := range s.loads {
-		out[id] = Layout{Slots: li.Slots, CtxPerSlot: li.CtxPerSlot, Stale: li.Limits != cur}
+		out[id] = Layout{Slots: li.Slots, CtxPerSlot: li.CtxPerSlot, Stale: !li.Fixed && li.Limits != cur}
 	}
 	return out
 }

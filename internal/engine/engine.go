@@ -46,6 +46,33 @@ func (e *decisionModelError) Error() string {
 
 func (*decisionModelError) Unwrap() error { return ErrDecisionModel }
 
+// ErrWrongKind is returned when a request is not of the kind its model
+// is served for, where a media kind is involved: a chat, completion,
+// embedding or decision request that names a speech or image model, or a
+// speech or image request that names any other model. As for a decision
+// model, the catalog decides, and the error reads exactly like the
+// gateway's refusal: it names the endpoint that serves the model.
+var ErrWrongKind = errors.New("engine: model does not serve this kind of request")
+
+// WrongKindError is the error for a request aimed at model id, which is
+// served for something else (served: rt.ServedChat, rt.ServedSpeech, ...).
+// It wraps ErrWrongKind.
+func WrongKindError(id, served string) error {
+	return &wrongKindError{id: id, served: served}
+}
+
+type wrongKindError struct{ id, served string }
+
+func (e *wrongKindError) Error() string {
+	article := "a"
+	if e.served == rt.ServedEmbedding || e.served == rt.ServedImage {
+		article = "an"
+	}
+	return fmt.Sprintf("model %q is %s %s model: use POST %s", e.id, article, e.served, rt.EndpointFor(e.served))
+}
+
+func (*wrongKindError) Unwrap() error { return ErrWrongKind }
+
 // ErrNotChatModel is returned by SetDefault for a decision or embedding
 // model: the default answers chat requests that name no model, so only a
 // chat model can be it.
@@ -57,7 +84,7 @@ func (e *notChatError) Error() string { return e.msg }
 func (*notChatError) Unwrap() error   { return ErrNotChatModel }
 
 // chatModel reports whether a model can be the default.
-func chatModel(spec rt.ModelSpec) bool { return !spec.Decision && !spec.Embeddings }
+func chatModel(spec rt.ModelSpec) bool { return spec.ServedKind() == rt.ServedChat }
 
 // ErrBusy is returned by UnregisterIdle when the model has requests in
 // flight (or waiting in admission) and so must not be unloaded.
@@ -169,6 +196,10 @@ func kindName(k rt.Kind) string {
 		return live.KindEmbedding
 	case rt.KindDecision:
 		return live.KindDecision
+	case rt.KindSpeech:
+		return live.KindSpeech
+	case rt.KindImage:
+		return live.KindImage
 	default:
 		return live.KindChat
 	}
@@ -329,6 +360,10 @@ func (e *Engine) SetDefault(id string) error {
 		return &notChatError{fmt.Sprintf("%q is a decision model (served by /v1/systemone) and cannot be the default: the default answers chat requests that name no model", id)}
 	case m.Spec.Embeddings:
 		return &notChatError{fmt.Sprintf("%q is an embedding model and cannot be the default: the default answers chat requests that name no model", id)}
+	case m.Spec.Speech != nil:
+		return &notChatError{fmt.Sprintf("%q is a speech model (served by /v1/audio/speech) and cannot be the default: the default answers chat requests that name no model", id)}
+	case m.Spec.Image != nil:
+		return &notChatError{fmt.Sprintf("%q is an image model (served by /v1/images/generations) and cannot be the default: the default answers chat requests that name no model", id)}
 	}
 	e.defaultID = id
 	return nil
@@ -488,6 +523,13 @@ func (e *Engine) Complete(ctx context.Context, req rt.CompletionRequest) (rt.Tok
 		entry.inflight.Add(-1)
 		return nil, DecisionModelError(entry.Spec.ID)
 	}
+	// A speech or image model answers its own kind and nothing else, and
+	// no other model answers a speech or image request: refused here for
+	// the same reason, naming the endpoint that does serve the model.
+	if media := entry.Spec.MediaKind(); media != req.Kind && (media != 0 || req.Kind == rt.KindSpeech || req.Kind == rt.KindImage) {
+		entry.inflight.Add(-1)
+		return nil, WrongKindError(entry.Spec.ID, entry.Spec.ServedKind())
+	}
 	// An image for an instance that has no projector would be dropped by
 	// the runtime and answered from the text alone. Refused here, for
 	// the local API and the tunnel alike.
@@ -603,6 +645,9 @@ func (s *meteredStream) Recv() (rt.Chunk, error) {
 		s.usage, s.gotUsage = *c.Usage, true
 	}
 	switch {
+	case c.Err != "" && c.InvalidInput:
+		// A media request's refusal arrives in the stream (rt.Chunk).
+		s.outcome = live.OutcomeInvalidInput
 	case c.Err != "" || c.FinishReason == "error":
 		s.outcome = live.OutcomeError
 	case c.FinishReason == "cancelled":

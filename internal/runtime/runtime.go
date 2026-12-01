@@ -173,6 +173,11 @@ func IsInvalidInput(err error) bool {
 // predates /v1/systemone).
 var ErrRuntimeTooOld = errors.New("runtime: build too old for this model")
 
+// ErrUnsupportedModel is returned when a runtime family is asked for a
+// model of a kind it does not serve: a speech model under llama.cpp, a
+// chat model under a speech runtime. The catalog names the wrong family.
+var ErrUnsupportedModel = errors.New("runtime: this runtime does not serve models of this kind")
+
 // ModelSupporter is implemented by runtimes that can tell, without
 // loading, that their build cannot serve a model. modelops and assign ask
 // before downloading so an unservable placement is refused up front.

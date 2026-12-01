@@ -390,6 +390,12 @@ func buildTag(buildID string) (tag int, ok bool) {
 // llama_server_path) is not refused: the daemon cannot know, and the
 // load itself fails on a binary that is too old (unknown architecture).
 func checkBuildSupports(buildID string, m rt.ModelSpec) error {
+	if m.Media() {
+		// A catalog entry that names no runtime (or names llamacpp) for a
+		// speech or image model: llama-server cannot load it, whatever
+		// the build.
+		return fmt.Errorf("%w: %s is a %s model, which llama.cpp does not serve", rt.ErrUnsupportedModel, m.ID, m.ServedKind())
+	}
 	if !m.Decision {
 		return nil
 	}
@@ -405,6 +411,9 @@ func checkBuildSupports(buildID string, m rt.ModelSpec) error {
 // can serve m, so a decision model is refused before anything is
 // downloaded when the build predates decision support.
 func (a *Adapter) SupportsModel(ctx context.Context, m rt.ModelSpec) error {
+	if m.Media() {
+		return checkBuildSupports("", m)
+	}
 	if !m.Decision {
 		return nil
 	}

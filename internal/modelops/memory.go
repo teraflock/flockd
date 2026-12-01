@@ -46,6 +46,9 @@ type loadInfo struct {
 	Plan memory.PlanInput
 	// Scalable: slots follow demand (chat and embedding models).
 	Scalable bool
+	// Fixed: the layout does not depend on the plan limits at all (a
+	// speech or image model), so a change of limits never makes it stale.
+	Fixed bool
 	// Scaling state (scale.go): when demand first reached the slot count
 	// (zero = not saturated), since when the peak has fit in half the
 	// slots and the highest peak in that stretch, and the last resize or
@@ -199,6 +202,15 @@ func (s *Service) vramSampler() *memory.VRAMSampler {
 // Then the engine's current default is not protected: it is a stand-in or
 // the default being replaced, and it makes room like any other idle model.
 func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefault bool) error {
+	return s.admitKind(ctx, id, estimateMB, asDefault, true)
+}
+
+// admitKind is admit for a model that may (a chat model) or may not (a
+// speech or image model) become the node's default. The escape hatch
+// below, which loads the default over budget rather than leave the node
+// with nothing to serve, is for a model that can be the default; a media
+// model never is, so for it the budget is simply the budget.
+func (s *Service) admitKind(ctx context.Context, id string, estimateMB int64, asDefault, canBeDefault bool) error {
 	budget := s.MemoryBudgetMB()
 	if budget <= 0 {
 		return nil // no budget known: nothing to enforce
@@ -271,7 +283,7 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 			// engine with another chat model as its default, or with none.
 			def = s.Eng.DefaultModel()
 		}
-		if id == def || def == "" {
+		if canBeDefault && (id == def || def == "") {
 			// The default model (or the first load, which becomes it):
 			// the operator picked this model and the daemon cannot serve
 			// without it; refusing here would make the process exit at

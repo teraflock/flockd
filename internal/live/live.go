@@ -28,6 +28,8 @@ const (
 	KindCompletion = "completion"
 	KindEmbedding  = "embedding"
 	KindDecision   = "decision"
+	KindSpeech     = "speech"
+	KindImage      = "image"
 )
 
 // Origins: who asked (api/openapi.yaml RequestOrigin).
@@ -60,7 +62,8 @@ const (
 const DefaultCapacity = 200
 
 // InFlight is a request being served. Tokens is what has been generated
-// so far (0 for embeddings and decisions, which generate nothing).
+// so far (0 for embeddings, decisions, speech and images, which generate
+// no tokens).
 type InFlight struct {
 	ID        string    `json:"id"`
 	Model     string    `json:"model"`
