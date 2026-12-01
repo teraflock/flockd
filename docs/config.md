@@ -310,7 +310,7 @@ The same keys as environment variables:
 
 | family | serves | runtime | state |
 |---|---|---|---|
-| `sdcpp` | image generation | stable-diffusion.cpp's `sd-server` | written from a hands-on spike on the server; tested against a fake that speaks its API |
+| `sdcpp` | image generation | stable-diffusion.cpp's `sd-server` | run against the real server (tag master-1163-0915ceb, Metal) with a smoke-test model, alone and through a local mesh; the unit tests use a fake that reproduces its behaviour |
 
 There is no separate speech family. Speech models are expected to run
 under llama.cpp (upstream `llama-server` answers `POST /v1/audio/speech`):
@@ -339,7 +339,11 @@ What enabling a family does:
   `min_vram_mb`, as the mesh budgets it), whichever family serves it. It has no context or slots to plan and serves one request at a
   time; `max_concurrent`, `max_context` and the like do not apply to it.
 - `sdcpp` reads the weights on its first request, so a load ends with one
-  small warm-up generation; "loaded" means the model is in memory.
+  small warm-up generation; "loaded" means the model is in memory. Each
+  load gets a key of its own, handed to the server in a file only you can
+  read (never on its command line); the daemon talks to nothing on that
+  port that does not know the key, and starts the server on another port
+  if it did not get its own.
 
 Naming a family this daemon does not know refuses start-up, and so does a
 family named `llamacpp` or `mock`.

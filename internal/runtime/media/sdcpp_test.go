@@ -283,8 +283,8 @@ func TestSdcppCancelCancelsTheJob(t *testing.T) {
 // at the family's own (one second) interval.
 func TestSdcppFastJobIsNotHeldByThePollInterval(t *testing.T) {
 	d := sdcppFamily(t)
-	real, _ := Lookup("sdcpp")
-	d.Image.Jobs = real.Image.Jobs // the family's own interval, not the tests' short one
+	registered, _ := Lookup("sdcpp")
+	d.Image.Jobs = registered.Image.Jobs // the family's own interval, not the tests' short one
 	inst := load(t, fakeAdapter(t, d), kleinModel(t))
 	start := time.Now()
 	if _, err := drain(t, inst, picture("a boat", 64, 64, "png")); err != nil {

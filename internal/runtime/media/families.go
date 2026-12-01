@@ -21,7 +21,9 @@ import (
 //
 // sdcpp is written from the facts of the hands-on spike on
 // stable-diffusion.cpp's server (sd-server, tag master-1163-0915ceb) and
-// tested against a fake that speaks the same API; the comments say which
+// has been run against that server, on Metal, with a real model, alone
+// and through a local mesh. The unit tests run it against a fake that
+// reproduces what the real server does; the comments say which observed
 // fact each choice rests on.
 //
 // There is no speech family here. The speech spike ruled out the first
@@ -156,8 +158,16 @@ func sdWarmUp(m rt.ModelSpec) *rt.ImageRequest {
 }
 
 // sdSubmit is POST /sdcpp/v1/img_gen. Steps and guidance travel with the
-// request (sample_params); the sampler and scheduler are left to the
-// server's defaults for the model.
+// request (sample_params): left out, the server uses its own (20 steps,
+// cfg 7), which is another image. The catalog's guidance is the
+// classifier-free guidance scale, txt_cfg. distilled_guidance, the input
+// of models such as FLUX (whose cfg stays 1), is not sent: the wire has
+// no field for it yet, and the server's default (3.5) applies. The
+// sampler and scheduler are the server's defaults for the model family,
+// the same on every node of one build; the same seed gave the same bytes
+// across restarts and reloads. The seed is a signed 64-bit integer there
+// (0 is a seed like any other; a negative one means "random"): a seed of
+// 2^63 or more is refused with a 400.
 func sdSubmit(_ rt.ModelSpec, req *rt.ImageRequest) (string, map[string]any) {
 	body := map[string]any{
 		"prompt":      req.Prompt,
