@@ -526,3 +526,114 @@ func TestSharedFileIsNotCountedAgainstTheDiskBudget(t *testing.T) {
 		t.Error("a model with 3 MB of its own fit into a full 5 MB budget")
 	}
 }
+
+// publishedCatalogJSON is the flat catalog as the models repo emits it
+// (tools/validate -emit-flat): token models under `models`, speech and
+// image models under `media_models`, same entry shape, no prices.
+const publishedCatalogJSON = `{
+  "models": [
+    {"id": "qwen3-8b-q4_k_m", "display_name": "Qwen3 8B", "family": "qwen3", "params_b": 8, "quant": "Q4_K_M",
+     "sha256": "aaaa", "min_vram_mb": 6000, "min_ram_mb": 8000, "license": "Apache-2.0",
+     "artifact_url": "https://example.test/qwen3-8b-q4_k_m.gguf", "size_bytes": 5000, "payout_class": "s",
+     "context_length": 32768, "embeddings": false, "decision": false}
+  ],
+  "media_models": [
+    {"id": "kokoro-82m-f32", "display_name": "Kokoro 82M", "family": "kokoro", "params_b": 0.082, "quant": "F32",
+     "sha256": "bbbb", "min_vram_mb": 820, "min_ram_mb": 820, "license": "Apache-2.0",
+     "artifact_url": "https://example.test/Kokoro-82M-F32.gguf", "size_bytes": 100, "payout_class": "nano",
+     "context_length": 0, "embeddings": false, "decision": false,
+     "mmproj": {"url": "https://example.test/mmproj-Kokoro-82M-F16.gguf", "sha256": "cccc", "size_bytes": 200},
+     "kind": "speech",
+     "speech": {"voices": ["af_heart", "bm_george"], "formats": ["wav", "pcm"], "sample_rate": 24000}},
+    {"id": "flux.2-klein-4b-q4_0", "display_name": "FLUX.2 klein 4B", "family": "flux2", "params_b": 4, "quant": "Q4_0",
+     "sha256": "dddd", "min_vram_mb": 8000, "min_ram_mb": 9000, "license": "Apache-2.0",
+     "artifact_url": "https://example.test/flux-2-klein-4b-Q4_0.gguf", "size_bytes": 5000, "payout_class": "m",
+     "context_length": 0, "embeddings": false, "decision": false,
+     "kind": "image", "runtime": "sdcpp",
+     "files": [{"role": "vae", "url": "https://example.test/flux2_ae.safetensors", "sha256": "eeee", "size_bytes": 300},
+               {"role": "llm", "url": "https://example.test/Qwen3-4B-Q4_K_M.gguf", "sha256": "ffff", "size_bytes": 400}],
+     "image": {"sizes": ["512x512", "1024x1024"], "default_size": "1024x1024", "steps": 4, "guidance": 1,
+               "distilled_guidance": 3.5, "formats": ["png", "jpeg"]}},
+    {"id": "qwen3-8b-q4_k_m", "kind": "speech", "sha256": "9999"},
+    {"id": "nameless-kind", "sha256": "8888", "artifact_url": "https://example.test/x.gguf"}
+  ]
+}`
+
+// The published catalog keeps speech and image models under
+// `media_models`, where a daemon from before media output does not look.
+// This daemon reads both keys into one list.
+func TestCatalogReadsMediaModels(t *testing.T) {
+	cat, err := ParseCatalog([]byte(publishedCatalogJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range cat.Models {
+		ids = append(ids, m.ID)
+	}
+	// The two entries that must not be taken are not: an id `models`
+	// already has, and an entry with no kind (a chat model, as far as
+	// anything could tell).
+	if got := strings.Join(ids, " "); got != "qwen3-8b-q4_k_m kokoro-82m-f32 flux.2-klein-4b-q4_0" || cat.MediaModels != nil {
+		t.Fatalf("models = %s (media_models left: %d)", got, len(cat.MediaModels))
+	}
+	chat, _ := cat.Find("qwen3-8b-q4_k_m")
+	if chat.ServedKind() != KindChat || chat.SHA256 != "aaaa" {
+		t.Errorf("the chat model: kind %q sha %q", chat.ServedKind(), chat.SHA256)
+	}
+	voice, _ := cat.Find("kokoro-82m-f32")
+	sm := voice.SpeechModel()
+	if voice.ServedKind() != KindSpeech || voice.RuntimeFamily() != "llamacpp" || voice.Usable() != nil ||
+		sm == nil || strings.Join(sm.Voices, ",") != "af_heart,bm_george" || strings.Join(sm.Formats, ",") != "wav,pcm" || sm.SampleRate != 24000 {
+		t.Errorf("the speech model: kind %q runtime %q usable %v speech %+v", voice.ServedKind(), voice.RuntimeFamily(), voice.Usable(), sm)
+	}
+	if spec := voice.Spec(); spec.GetMmproj().GetSha256() != "cccc" || len(spec.GetFiles()) != 0 || spec.GetKind() != typesv1.ModelKind_MODEL_KIND_SPEECH {
+		t.Errorf("the speech model on the wire: %+v", spec)
+	}
+	img, _ := cat.Find("flux.2-klein-4b-q4_0")
+	im := img.ImageModel()
+	if img.ServedKind() != KindImage || img.RuntimeFamily() != "sdcpp" || img.Usable() != nil ||
+		im == nil || im.DefaultSize != "1024x1024" || im.Steps != 4 || im.Guidance != 1 || im.DistilledGuidance != 3.5 {
+		t.Errorf("the image model: kind %q runtime %q usable %v image %+v", img.ServedKind(), img.RuntimeFamily(), img.Usable(), im)
+	}
+	if files := img.Spec().GetFiles(); len(files) != 2 || files[0].GetRole() != "vae" || files[1].GetRole() != "llm" || files[1].GetSha256() != "ffff" {
+		t.Errorf("the image model's files: %+v", files)
+	}
+
+	// A catalog with no media models has no such key, and reads as before.
+	plain, err := ParseCatalog([]byte(`{"models":[{"id":"a","sha256":"1"}]}`))
+	if err != nil || len(plain.Models) != 1 {
+		t.Fatalf("a catalog without media_models: %v, %+v", err, plain)
+	}
+	// An entry under media_models is held to the same rules as any other.
+	if _, err := ParseCatalog([]byte(`{"models":[],"media_models":[{"id":"x","kind":"speech"}]}`)); err == nil {
+		t.Error("a media entry without a sha256 was accepted")
+	}
+}
+
+// A speech or image entry found under `models` (a hand-written catalog,
+// a mirror that merged the two lists) is the model its kind says, not a
+// chat model; and listed under both keys it is there once.
+func TestMediaEntryUnderModelsIsStillAMediaModel(t *testing.T) {
+	cat, err := ParseCatalog([]byte(`{
+	  "models": [
+	    {"id": "kokoro-82m-f32", "sha256": "bbbb", "artifact_url": "https://example.test/Kokoro-82M-F32.gguf", "size_bytes": 100,
+	     "min_ram_mb": 820, "kind": "speech", "mmproj": {"url": "https://example.test/mmproj.gguf", "sha256": "cccc", "size_bytes": 200},
+	     "speech": {"voices": ["af_heart"], "formats": ["wav", "pcm"], "sample_rate": 24000}}
+	  ],
+	  "media_models": [
+	    {"id": "kokoro-82m-f32", "sha256": "other", "kind": "speech",
+	     "speech": {"voices": ["someone_else"], "formats": ["wav"], "sample_rate": 24000}}
+	  ]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Models) != 1 {
+		t.Fatalf("%d entries, want the model once", len(cat.Models))
+	}
+	voice := cat.Models[0]
+	if voice.ServedKind() != KindSpeech || !voice.Media() || voice.Usable() != nil || voice.SHA256 != "bbbb" || voice.SpeechModel() == nil {
+		t.Errorf("kind %q media %v usable %v sha %q", voice.ServedKind(), voice.Media(), voice.Usable(), voice.SHA256)
+	}
+}

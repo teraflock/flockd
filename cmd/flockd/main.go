@@ -378,7 +378,9 @@ func run() error {
 	}
 	// The other families the node can run go into the capability profile
 	// too (CapabilityProfile.runtimes), from their manifests alone.
-	advertiseFamilies(ctx, hw, families, 30*time.Second, log)
+	// Boot does not wait long for them: a family that is slow to resolve
+	// is asked again in the background.
+	advertiseFamilies(ctx, hw, families, 5*time.Second, 15*time.Second, log)
 
 	// The default model is not on the boot path (flockd#48): the API and
 	// the tunnel come up now and the model is fetched and loaded behind

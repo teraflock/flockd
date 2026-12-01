@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,11 +41,13 @@ func runtimesOf(hw *typesv1.CapabilityProfile) string {
 func TestCapabilityListsEveryFamilyAndKeepsTheLlamaBuild(t *testing.T) {
 	hw := &typesv1.CapabilityProfile{}
 	setRuntimeBuild(hw, rt.FamilyLlamaCpp, "llamacpp-b11382-3")
-	advertiseFamilies(context.Background(), hw, map[string]fixedResolver{
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop() // ends the background retry of the family that never resolves
+	advertiseFamilies(ctx, hw, map[string]fixedResolver{
 		"sdcpp":  {id: "sdcpp-1163-1"},
 		"tts":    {id: "tts-0.1-1"},
 		"absent": {err: errors.New("absent: manifest x has no build for this platform")},
-	}, time.Second, discardLog())
+	}, time.Second, time.Hour, discardLog())
 
 	if got := runtimesOf(hw); got != "llamacpp=llamacpp-b11382-3 sdcpp=sdcpp-1163-1 tts=tts-0.1-1" {
 		t.Errorf("runtimes = %s, want the three that resolve (a family with no build is not advertised)", got)
@@ -151,5 +154,54 @@ func TestMockRuntimeLoadsMediaFixtures(t *testing.T) {
 	}
 	if res, err := rt.DrainMedia(stream); err != nil || len(res.Data) == 0 {
 		t.Fatalf("image fixture: %v", err)
+	}
+}
+
+// lateResolver is a family whose manifest cannot be read at boot (no
+// network yet, a slow host) and can a little later.
+type lateResolver struct {
+	calls   *atomic.Int32
+	failFor int32
+	hang    bool // the first attempt hangs until its deadline
+}
+
+func (r lateResolver) Resolve(ctx context.Context) (string, error) {
+	if n := r.calls.Add(1); n <= r.failFor {
+		if r.hang && n == 1 {
+			<-ctx.Done()
+		}
+		return "", errors.New("manifest host not reachable")
+	}
+	return "sdcpp-1163-1", nil
+}
+
+// A family that does not resolve at boot does not hold boot up for long,
+// is not advertised meanwhile, and is on the profile (so in the next
+// Hello) once it resolves.
+func TestFamilyThatResolvesLateIsAdvertisedLate(t *testing.T) {
+	hw := &typesv1.CapabilityProfile{}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	slow, quick := lateResolver{calls: new(atomic.Int32), failFor: 2, hang: true}, lateResolver{calls: new(atomic.Int32)}
+	start := time.Now()
+	advertiseFamilies(ctx, hw, map[string]lateResolver{"sdcpp": slow, "tts": quick}, 100*time.Millisecond, 10*time.Millisecond, discardLog())
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Errorf("boot waited %s for a family that does not answer", waited)
+	}
+	if got := runtimesOf(hw); got != "tts=sdcpp-1163-1" {
+		t.Errorf("runtimes right after boot = %q, want only the family that resolved", got)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(runtimesOf(capabilitySnapshot(hw)), "sdcpp=sdcpp-1163-1") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the family was never advertised after it became resolvable (%d attempts): %s", slow.calls.Load(), runtimesOf(capabilitySnapshot(hw)))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Once resolved it is left alone.
+	n := slow.calls.Load()
+	time.Sleep(100 * time.Millisecond)
+	if slow.calls.Load() != n {
+		t.Error("a resolved family is still being asked")
 	}
 }

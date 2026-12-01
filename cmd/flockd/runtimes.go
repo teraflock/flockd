@@ -105,26 +105,56 @@ type familyResolver interface {
 // advertiseFamilies puts every enabled family that has a build for this
 // machine into the capability profile. Only the manifest is read: a
 // family's runtime is downloaded the first time a model of the family is
-// loaded. A family that cannot be resolved (no build for this platform,
-// a manifest that is unreachable or untrusted) is not advertised, so
-// nothing is placed here for it; its adapter stays registered, and the
-// first model of the family the operator loads by hand puts it on the
-// profile after all (reportRuntimeBuild).
-func advertiseFamilies[R familyResolver](ctx context.Context, hw *typesv1.CapabilityProfile, families map[string]R, timeout time.Duration, log *slog.Logger) {
-	names := make([]string, 0, len(families))
-	for name := range families {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		rctx, cancel := context.WithTimeout(ctx, timeout)
+// loaded. The families are asked together and boot waits for them at most
+// timeout in all. A family that did not resolve in that time (no network
+// yet, a manifest host that is slow or down, no build for this platform)
+// is not advertised, so nothing is placed here for it, and is asked again
+// in the background, with backoff from retryMin, until it resolves or ctx
+// ends: the profile then has it, and the next Hello carries it (the
+// session protocol has no capability update of its own). Loading a model
+// of the family by hand puts it on the profile too (reportRuntimeBuild).
+func advertiseFamilies[R familyResolver](ctx context.Context, hw *typesv1.CapabilityProfile, families map[string]R, timeout, retryMin time.Duration, log *slog.Logger) {
+	resolve := func(name string, wait time.Duration) error {
+		rctx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
 		id, err := families[name].Resolve(rctx)
-		cancel()
 		if err != nil {
-			log.Warn("runtime family not advertised: no usable build for this node", "runtime", name, "err", err)
-			continue
+			return err
 		}
 		setRuntimeBuild(hw, name, id)
 		log.Info("runtime family available", "runtime", name, "runtime_build_id", id)
+		return nil
 	}
+	var first sync.WaitGroup
+	for name := range families {
+		first.Add(1)
+		go func() {
+			err := resolve(name, timeout)
+			first.Done()
+			if err == nil {
+				return
+			}
+			log.Warn("runtime family not advertised yet: no usable build for this node; asking again in the background", "runtime", name, "err", err)
+			for backoff := retryMin; ; backoff = min(backoff*2, familyRetryMax) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if err := resolve(name, familyRetryTimeout); err == nil {
+					return
+				} else {
+					log.Debug("runtime family still not resolved", "runtime", name, "err", err)
+				}
+			}
+		}()
+	}
+	first.Wait()
 }
+
+// familyRetryMax is the longest pause between two attempts to resolve a
+// family, and familyRetryTimeout how long one such attempt may take.
+const (
+	familyRetryMax     = 10 * time.Minute
+	familyRetryTimeout = 30 * time.Second
+)

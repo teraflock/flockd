@@ -25,6 +25,12 @@ import (
 // (catalog/*.yaml). JSON is accepted too.
 type Catalog struct {
 	Models []CatalogModel `yaml:"models" json:"models"`
+	// MediaModels is where the published catalog keeps its speech and
+	// image entries, in the same shape: a daemon that predates media
+	// output reads `models` alone and would list one found there as a
+	// chat model. ParseCatalog moves them into Models; nothing else reads
+	// this field.
+	MediaModels []CatalogModel `yaml:"media_models,omitempty" json:"media_models,omitempty"`
 }
 
 // CatalogModel is one curated model entry.
@@ -336,6 +342,22 @@ func ParseCatalog(raw []byte) (*Catalog, error) {
 	} else if err := yaml.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("models: parse yaml catalog: %w", err)
 	}
+	// One list from here on. An entry under media_models that names no
+	// kind is dropped (appended, it would pass for a chat model, which is
+	// the one thing that key exists to prevent), and so is one whose id
+	// `models` already has.
+	seen := map[string]bool{}
+	for _, m := range c.Models {
+		seen[m.ID] = true
+	}
+	for _, m := range c.MediaModels {
+		if m.Kind == "" || seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		c.Models = append(c.Models, m)
+	}
+	c.MediaModels = nil
 	for _, m := range c.Models {
 		if m.ID == "" || m.SHA256 == "" {
 			return nil, fmt.Errorf("models: catalog entry missing id or sha256: %+v", m)
