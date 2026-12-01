@@ -81,6 +81,16 @@ func (a *Adapter) SupportsModel(ctx context.Context, m rt.ModelSpec) error {
 	return err
 }
 
+// PrepareRuntime implements runtime.RuntimePreparer: the family's build
+// is fetched and verified here, ahead of Load, which then finds it cached.
+func (a *Adapter) PrepareRuntime(ctx context.Context, m rt.ModelSpec) error {
+	if err := a.checkKind(m); err != nil {
+		return err
+	}
+	_, err := a.Fetcher.EnsureSelection(ctx, a.Accels...)
+	return err
+}
+
 // Load fetches and verifies the family's build if this is the first model
 // of the family, starts the server on a loopback port with the model's
 // files, waits for it to be healthy and returns the serving instance.

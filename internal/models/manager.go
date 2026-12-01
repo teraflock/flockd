@@ -404,8 +404,10 @@ func (m *Manager) EnsureArtifact(ctx context.Context, spec *typesv1.ModelSpec, o
 	m.mu.Unlock()
 
 	// Pre-flight on the whole set: nothing is fetched that cannot fit.
+	// A file another model here already holds costs no disk (linkShared):
+	// nothing is evicted to make room for it.
 	need := set.totalBytes()
-	if err := m.evictForLocked(ctx, id, need, origin == OriginMesh); err != nil {
+	if err := m.evictForLocked(ctx, id, need-m.sharedBytes(id, set.Files), origin == OriginMesh); err != nil {
 		// The operator sees this row; the 202 that started an operator
 		// download went out before this check ran.
 		m.Activity.Record(activity.KindDownloadFailed, actorFor(origin), id,
@@ -578,7 +580,7 @@ func (m *Manager) extend(ctx context.Context, old *cacheEntry, set artifactSet, 
 		}
 	}
 	if len(missing) > 0 {
-		if err := m.evictForLocked(ctx, id, need, origin == OriginMesh); err != nil {
+		if err := m.evictForLocked(ctx, id, need-m.sharedBytes(id, missing), origin == OriginMesh); err != nil {
 			return keepOld("no room for the new files", err)
 		}
 		var done int64
@@ -681,8 +683,25 @@ func (m *Manager) downloadSet(ctx context.Context, set artifactSet, entry *cache
 // the disk budget errs towards keeping room. false = nothing to share (or
 // the filesystem will not link): the file is downloaded as usual.
 func (m *Manager) linkShared(id string, f artifactFile, dest string) bool {
-	if !isRealSHA(f.SHA256) {
+	src := m.sharedSource(id, f)
+	if src == "" {
 		return false
+	}
+	_ = os.Remove(dest) // a wrong or partial file from an earlier attempt
+	if err := os.Link(src, dest); err != nil {
+		m.Log.Debug("could not share a file between models; downloading it", "model", id, "file", f.Name, "err", err)
+		return false
+	}
+	m.rememberVerified(dest)
+	m.Log.Info("model file shared with a model already on disk", "model", id, "file", f.Name, "size_mb", f.SizeBytes/1024/1024)
+	return true
+}
+
+// sharedSource is the path of a file another ready model holds that is
+// the very file f pins (same sha256, same size), or "".
+func (m *Manager) sharedSource(id string, f artifactFile) string {
+	if !isRealSHA(f.SHA256) {
+		return ""
 	}
 	var src string
 	m.mu.Lock()
@@ -698,19 +717,45 @@ func (m *Manager) linkShared(id string, f artifactFile, dest string) bool {
 	}
 	m.mu.Unlock()
 	if src == "" {
-		return false
+		return ""
 	}
 	fi, err := os.Stat(src)
 	if err != nil || fi.IsDir() || (f.SizeBytes > 0 && fi.Size() != f.SizeBytes) {
+		return ""
+	}
+	return src
+}
+
+// sharedBytes is how much of files a hard link to another model's file
+// would satisfy, on a filesystem that links. 0 where it does not: the
+// files are then downloaded, and need their room.
+func (m *Manager) sharedBytes(id string, files []artifactFile) int64 {
+	var total int64
+	for _, f := range files {
+		if f.SizeBytes > 0 && m.sharedSource(id, f) != "" {
+			total += f.SizeBytes
+		}
+	}
+	if total > 0 && !m.canLink() {
+		return 0
+	}
+	return total
+}
+
+// canLink reports whether the model directory takes hard links.
+func (m *Manager) canLink() bool {
+	probe, err := os.CreateTemp(m.Dir, ".link-probe-*")
+	if err != nil {
 		return false
 	}
-	_ = os.Remove(dest) // a wrong or partial file from an earlier attempt
-	if err := os.Link(src, dest); err != nil {
-		m.Log.Debug("could not share a file between models; downloading it", "model", id, "file", f.Name, "err", err)
+	name := probe.Name()
+	_ = probe.Close()
+	defer os.Remove(name)
+	link := name + ".link"
+	if err := os.Link(name, link); err != nil {
 		return false
 	}
-	m.rememberVerified(dest)
-	m.Log.Info("model file shared with a model already on disk", "model", id, "file", f.Name, "size_mb", fi.Size()/1024/1024)
+	_ = os.Remove(link)
 	return true
 }
 

@@ -157,17 +157,6 @@ func (s *Supervisor) spawn() error {
 		return fmt.Errorf("%s: start %s: %w", s.prefix, s.name, err)
 	}
 	s.cmd = cmd
-	exited := make(chan struct{})
-	s.exited, s.exitErr = exited, nil
-	go func() {
-		err := cmd.Wait()
-		s.mu.Lock()
-		if s.exited == exited {
-			s.exitErr = err
-		}
-		s.mu.Unlock()
-		close(exited)
-	}()
 	// One guard per supervisor, created on first spawn and closed by
 	// Stop(); a respawned child joins the same job. Failure is a warning:
 	// the guard is a safety net for daemon crashes, not the stop path.
@@ -182,6 +171,19 @@ func (s *Supervisor) spawn() error {
 		s.log.Warn(s.name+" not adopted by child guard", "pid", cmd.Process.Pid, "err", err)
 	}
 	s.log.Info(s.name+" started", "pid", cmd.Process.Pid, "url", s.url)
+	// Wait only after the guard has adopted the child: on Windows adopt
+	// uses the process handle, which Wait releases when the child exits.
+	exited := make(chan struct{})
+	s.exited, s.exitErr = exited, nil
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		if s.exited == exited {
+			s.exitErr = err
+		}
+		s.mu.Unlock()
+		close(exited)
+	}()
 	return nil
 }
 

@@ -185,6 +185,14 @@ type ModelSupporter interface {
 	SupportsModel(ctx context.Context, m ModelSpec) error
 }
 
+// RuntimePreparer is implemented by runtimes whose own build may have to
+// be downloaded before the first model can be loaded. modelops calls it
+// before it takes the admission lock, so a first load of one family does
+// not hold up every other load for the length of a download.
+type RuntimePreparer interface {
+	PrepareRuntime(ctx context.Context, m ModelSpec) error
+}
+
 // Message is one chat message. Content is its text. Parts is set only
 // for a message that carries an image (proto design note 2026-11-29): it
 // is then the whole content in order, and Content holds just the text.

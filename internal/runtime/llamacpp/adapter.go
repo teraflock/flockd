@@ -101,6 +101,13 @@ func (a *Adapter) Prepare(ctx context.Context) (string, error) {
 	return sel.BuildID, nil
 }
 
+// PrepareRuntime implements runtime.RuntimePreparer: Prepare, for
+// whichever model is about to be loaded.
+func (a *Adapter) PrepareRuntime(ctx context.Context, _ rt.ModelSpec) error {
+	_, err := a.Prepare(ctx)
+	return err
+}
+
 // record remembers the Fetcher's pick and logs it the first time (and
 // whenever it changes, e.g. a manifest that grew a lane).
 func (a *Adapter) record(sel Selection) string {

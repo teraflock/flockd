@@ -527,6 +527,15 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 		minEstimate = memory.MediaFootprintMB(int64(pspec.GetMinRamMb()), int64(pspec.GetMinVramMb()), fileBytes)
 	}
 
+	// The runtime's own build may still have to be downloaded (the first
+	// model of a family): before the lock, not under it, where it would
+	// hold up every other load on the node.
+	if p, ok := s.Loader.(rt.RuntimePreparer); ok {
+		if err := p.PrepareRuntime(ctx, spec); err != nil {
+			return nil, err
+		}
+	}
+
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
 	if inst, ok := s.loadedInstance(id); ok {

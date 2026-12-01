@@ -418,6 +418,9 @@ func TestModelsShareAFileTheyBothPin(t *testing.T) {
 
 	dir := t.TempDir()
 	m, _ := NewManager(dir, 0, quietLog())
+	if !m.canLink() {
+		t.Skip("this filesystem does not take hard links: the file is downloaded twice, as it should be")
+	}
 	if _, err := m.EnsureArtifact(context.Background(), klein, OriginMesh); err != nil {
 		t.Fatal(err)
 	}
@@ -479,5 +482,47 @@ func TestMediaFileRoleFollowsTheCatalog(t *testing.T) {
 	}
 	if _, err := os.Stat(b.Files[0].Path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A file the second model would share with the first costs no disk, so
+// no room is made for it: under a budget that holds both models once the
+// encoder is shared, fetching the second must not evict the first.
+func TestSharedFileIsNotCountedAgainstTheDiskBudget(t *testing.T) {
+	blobs := map[string][]byte{}
+	srv := artifactServer(t, blobs)
+	defer srv.Close()
+	klein := mediaFixture("flux.2-klein", srv.URL, typesv1.ModelKind_MODEL_KIND_IMAGE, "klein.gguf", map[string]string{"vae": "vae.safetensors"}, blobs)
+	zimage := mediaFixture("z-image-turbo", srv.URL, typesv1.ModelKind_MODEL_KIND_IMAGE, "zimage.gguf", map[string]string{"vae": "zvae.safetensors"}, blobs)
+	llm := bytes.Repeat([]byte("q"), 3<<20)
+	blobs["Qwen3-4B-Q4_K_M.gguf"] = llm
+	shared := func() *typesv1.ArtifactFile {
+		return &typesv1.ArtifactFile{Role: "llm", Url: srv.URL + "/Qwen3-4B-Q4_K_M.gguf", Sha256: shaOf(llm), SizeBytes: uint64(len(llm))}
+	}
+	klein.Files, zimage.Files = append(klein.Files, shared()), append(zimage.Files, shared())
+
+	dir := t.TempDir()
+	m, _ := NewManager(dir, 5, quietLog()) // 5 MB: the 3 MB encoder once, not twice
+	if !m.canLink() {
+		t.Skip("this filesystem does not take hard links")
+	}
+	if _, err := m.EnsureArtifact(context.Background(), klein, OriginMesh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.EnsureArtifact(context.Background(), zimage, OriginMesh); err != nil {
+		t.Fatalf("the second model, whose large file is already here: %v", err)
+	}
+	if !m.Has("flux.2-klein") || !m.Has("z-image-turbo") {
+		t.Errorf("first model kept: %v, second model here: %v; want both", m.Has("flux.2-klein"), m.Has("z-image-turbo"))
+	}
+	// A file nobody holds still needs its room: a third model with a
+	// 3 MB file of its own does not fit beside the two.
+	other := mediaFixture("big", srv.URL, typesv1.ModelKind_MODEL_KIND_IMAGE, "big.gguf", nil, blobs)
+	own := bytes.Repeat([]byte("z"), 3<<20)
+	blobs["own.gguf"] = own
+	other.Files = append(other.Files, &typesv1.ArtifactFile{Role: "llm", Url: srv.URL + "/own.gguf", Sha256: shaOf(own), SizeBytes: uint64(len(own))})
+	m.IsLoaded = func(string) bool { return true } // nothing may be evicted
+	if _, err := m.EnsureArtifact(context.Background(), other, OriginMesh); err == nil {
+		t.Error("a model with 3 MB of its own fit into a full 5 MB budget")
 	}
 }

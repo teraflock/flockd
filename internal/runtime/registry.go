@@ -88,6 +88,20 @@ func (g *Registry) SupportsModel(ctx context.Context, m ModelSpec) error {
 	return nil
 }
 
+// PrepareRuntime implements RuntimePreparer for the family of m, when
+// that family has something to prepare. A family this node does not have
+// is not an error here: Load says so.
+func (g *Registry) PrepareRuntime(ctx context.Context, m ModelSpec) error {
+	r, err := g.adapter(m)
+	if err != nil {
+		return nil
+	}
+	if p, ok := r.(RuntimePreparer); ok {
+		return p.PrepareRuntime(ctx, m)
+	}
+	return nil
+}
+
 // FamilyMock is the family the in-process mock runtime reports: it is
 // not llama.cpp and must never be advertised as if it were.
 const FamilyMock = "mock"

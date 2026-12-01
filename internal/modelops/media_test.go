@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/teraflock/flockd/internal/engine"
+	"github.com/teraflock/flockd/internal/memory"
 	"github.com/teraflock/flockd/internal/models"
 	rt "github.com/teraflock/flockd/internal/runtime"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
@@ -276,5 +277,152 @@ func TestSpeechModelUnderLlamaCpp(t *testing.T) {
 	}
 	if eng.DefaultModel() != "" {
 		t.Errorf("a speech model became the default: %q", eng.DefaultModel())
+	}
+}
+
+// idleFootprint is an instance whose process, as Health reports it, holds
+// little: an sd-server between generations, or one the supervisor
+// restarted that has not read its weights again.
+type idleFootprint struct {
+	rt.Instance
+	mb int64
+}
+
+func (i idleFootprint) Health(ctx context.Context) (rt.Stats, error) {
+	st, err := i.Instance.Health(ctx)
+	st.MemUsedMB = i.mb
+	return st, err
+}
+
+type idleRuntime struct {
+	*recordingRuntime
+	mb int64
+}
+
+func (r idleRuntime) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudget) (rt.Instance, error) {
+	inst, err := r.recordingRuntime.Load(ctx, m, res)
+	if err != nil {
+		return nil, err
+	}
+	return idleFootprint{inst, r.mb}, nil
+}
+
+// A media model stays charged what it declares when its process is
+// measured holding less: the declared figure is the peak of a
+// generation, and the room for it must not be given to another model
+// between two requests. A measurement above it raises the charge.
+func TestMediaChargeIsNeverBelowTheDeclaredFootprint(t *testing.T) {
+	ctx := context.Background()
+	svc, eng, fake := mediaHarness(t)
+	svc.Loader.(*rt.Registry).Register("fake", idleRuntime{fake, 150})
+	svc.SetMemoryBudgetMB(9500)
+	if err := svc.Load(ctx, "flux"); err != nil { // declares 9000 MB
+		t.Fatal(err)
+	}
+	svc.Measure(ctx) // the housekeeping tick finds it holding 150 MB
+	if m := svc.Memory(); m.Models["flux"] != 9000 || m.UsedMB != 9000 {
+		t.Fatalf("after a measurement of 150 MB: flux charged %d MB, %d used; want the declared 9000", m.Models["flux"], m.UsedMB)
+	}
+	// 9000 + 600 > 9500: the speech model only fits in the image model's
+	// place, never beside it.
+	if err := svc.Load(ctx, "voice"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(loadedIDs(eng)); got != "[voice]" {
+		t.Errorf("loaded = %s, want the speech model in the idle image model's place, not beside it", got)
+	}
+
+	svc, _, fake = mediaHarness(t)
+	svc.Loader.(*rt.Registry).Register("fake", idleRuntime{fake, 11000})
+	if err := svc.Load(ctx, "flux"); err != nil {
+		t.Fatal(err)
+	}
+	svc.Measure(ctx)
+	if got := svc.Memory().Models["flux"]; got != 11000 {
+		t.Errorf("a process measured at 11000 MB is charged %d MB", got)
+	}
+}
+
+// On a discrete GPU the card is read at one moment, and an idle image
+// model holds almost none of it then: the card still counts as holding
+// what its models are charged, so nothing is admitted into the room the
+// next generation needs.
+func TestMediaChargeOnADiscreteGPUSurvivesTheCardSample(t *testing.T) {
+	ctx := context.Background()
+	svc, eng, _ := mediaHarness(t)
+	svc.Hardware = &typesv1.CapabilityProfile{RamTotalMb: 64000, Gpus: []*typesv1.GpuInfo{{Vendor: "nvidia", VramMb: 24000}}}
+	svc.SetMemoryBudgetMB(9500)
+	vram := int64(300)
+	svc.VRAM = memory.NewVRAMSampler(svc.Hardware, quietLog())
+	svc.VRAM.Query = func(context.Context) (int64, error) { return vram, nil }
+	if err := svc.Load(ctx, "flux"); err != nil {
+		t.Fatal(err)
+	}
+	svc.Measure(ctx) // the card holds 300 MB: the model is idle
+	if m := svc.Memory(); m.UsedMB != 9000 || m.Models["flux"] != 9000 {
+		t.Fatalf("with the card read at 300 MB: used %d, flux %d; want the declared 9000", m.UsedMB, m.Models["flux"])
+	}
+	if err := svc.Load(ctx, "voice"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(loadedIDs(eng)); got != "[voice]" {
+		t.Errorf("loaded = %s, want the speech model in the image model's place, not beside it", got)
+	}
+	// A card that holds more than the models are charged counts in full.
+	vram = 9800
+	svc.Measure(ctx)
+	if got := svc.Memory().UsedMB; got != 9800 {
+		t.Errorf("with the card read at 9800 MB: used %d", got)
+	}
+}
+
+// preparingRuntime is a family whose build has to be fetched first, and
+// which notes whether the admission lock was free while it did.
+type preparingRuntime struct {
+	*recordingRuntime
+	svc      *Service
+	prepared []string
+	lockFree bool
+}
+
+func (r *preparingRuntime) PrepareRuntime(_ context.Context, m rt.ModelSpec) error {
+	r.prepared = append(r.prepared, m.ID)
+	if r.svc.admitMu.TryLock() {
+		r.lockFree = true
+		r.svc.admitMu.Unlock()
+	}
+	if r.loads() != 0 {
+		return errors.New("prepared after the load")
+	}
+	if m.ID == "voice" {
+		return errors.New("no build of this runtime for this machine")
+	}
+	return nil
+}
+
+// A family's runtime is fetched before the admission lock is taken, so a
+// first load that downloads a runtime does not stop every other load;
+// and a runtime that cannot be had fails the load before admission
+// unloads anything for it.
+func TestRuntimeIsPreparedBeforeTheAdmissionLock(t *testing.T) {
+	ctx := context.Background()
+	svc, eng, fake := mediaHarness(t)
+	prep := &preparingRuntime{recordingRuntime: fake, svc: svc}
+	svc.Loader.(*rt.Registry).Register("fake", prep)
+	svc.SetMemoryBudgetMB(9500)
+	if err := svc.Load(ctx, "flux"); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(prep.prepared) != "[flux]" || !prep.lockFree {
+		t.Errorf("prepared %v with the admission lock free: %v; want the runtime prepared once, outside the lock", prep.prepared, prep.lockFree)
+	}
+	// voice would need flux unloaded to fit; its runtime cannot be had,
+	// so nothing is unloaded for it.
+	prep.recordingRuntime = &recordingRuntime{MockRuntime: rt.NewMockRuntime(0)}
+	if err := svc.Load(ctx, "voice"); err == nil || !strings.Contains(err.Error(), "no build of this runtime") {
+		t.Fatalf("load with a runtime that cannot be prepared: err = %v", err)
+	}
+	if got := fmt.Sprint(loadedIDs(eng)); got != "[flux]" {
+		t.Errorf("loaded = %s, want flux kept", got)
 	}
 }

@@ -129,12 +129,20 @@ func (s *Service) Memory() MemorySnapshot {
 // discrete GPUs the host-side measurement misses VRAM, so the per-model
 // figure stays the estimate; the card-wide VRAM sample replaces the sum
 // in usedLocked instead.
+//
+// A speech or image model (Fixed) is never charged less than it declares:
+// the declared figure is its peak, and what the process holds between
+// two requests (or after the supervisor restarted it) is a fraction of
+// that. A measurement only ever raises its charge.
 func (s *Service) footprintLocked(id string) int64 {
 	li, ok := s.loads[id]
 	if !ok {
 		return 0
 	}
 	if li.MeasuredMB > 0 && !memory.Discrete(s.Hardware) {
+		if li.Fixed {
+			return max(li.MeasuredMB, li.EstimateMB)
+		}
 		return li.MeasuredMB
 	}
 	return li.EstimateMB
@@ -156,18 +164,37 @@ func (s *Service) hostFootprintLocked(id string) int64 {
 // usedLocked is the total charged against the budget. On a discrete GPU
 // with a VRAM sample it is the card's measured usage plus the estimate of
 // every model loaded since that sample (the card has not been re-read
-// yet); otherwise the sum of per-model footprints. A model unloaded since
+// yet), and never less than the models it saw are charged when one of
+// them is a speech or image model; otherwise the sum of per-model
+// footprints. A model unloaded since
 // the sample still counts until the next tick — the conservative side.
 func (s *Service) usedLocked() int64 {
 	var used int64
 	if memory.Discrete(s.Hardware) && !s.vramSampledAt.IsZero() {
-		used = s.vramUsedMB + s.drainingMB
+		// sampled: what the models the sample saw are charged, and whether
+		// one of them is a speech or image model. The card was read at
+		// one moment, and such a model's use swings between almost
+		// nothing and its declared peak: with one loaded, the card counts
+		// as holding at least what its models are charged, however little
+		// it held when it was read.
+		var sampled int64
+		fixed := false
 		for _, m := range s.Eng.Models() {
-			if li, ok := s.loads[m.Spec.ID]; ok && li.VRAMSeq == s.vramSampleSeq {
+			li, ok := s.loads[m.Spec.ID]
+			switch {
+			case !ok:
+			case li.VRAMSeq == s.vramSampleSeq:
 				used += li.EstimateMB
+			default:
+				sampled += li.EstimateMB
+				fixed = fixed || li.Fixed
 			}
 		}
-		return used
+		card := s.vramUsedMB
+		if fixed {
+			card = max(card, sampled)
+		}
+		return card + used + s.drainingMB
 	}
 	for _, m := range s.Eng.Models() {
 		used += s.footprintLocked(m.Spec.ID)
