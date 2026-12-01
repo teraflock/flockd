@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -378,6 +379,43 @@ func TestMediaClientDisconnectStopsTheRuntime(t *testing.T) {
 	waitTrue(t, "the generation to stop", func() bool { return !generating() })
 }
 
+// A client that stops reading does not hold the model for as long as it
+// likes: when a write of audio is not taken within the write deadline
+// the response is dropped and the request is stopped at the runtime.
+func TestSpeechClientThatStopsReadingIsDropped(t *testing.T) {
+	old := speechWriteTimeout
+	speechWriteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { speechWriteTimeout = old })
+
+	// A runtime with far more audio than the socket buffers hold.
+	piece := bytes.Repeat([]byte("a"), 256<<10)
+	firehose := &scripted{chunks: func(ctx context.Context, ch chan<- rt.Chunk) {
+		for n := 0; n < 2000; n++ { // ~500 MiB if anybody took it
+			select {
+			case ch <- rt.Chunk{Media: &rt.MediaPiece{Data: piece, MIME: "audio/wav"}}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}}
+	srv := newMediaServer(t, rt.NewMockRuntime(0), nil, map[string]rt.Instance{"speech-firehose": firehose})
+
+	// A raw connection: the request is sent and the answer never read.
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	body := `{"model":"speech-firehose","input":"Hello.","voice":"af_heart"}`
+	fmt.Fprintf(conn, "POST /v1/audio/speech HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+
+	waitTrue(t, "the request to be stopped at the runtime", firehose.closed.Load)
+	waitTrue(t, "the model's slot to be free", func() bool {
+		u, _ := srv.eng.Usage("speech-firehose")
+		return u.Inflight == 0
+	})
+}
+
 type imageResponse struct {
 	Created int64 `json:"created"`
 	Data    []struct {
@@ -474,6 +512,8 @@ func TestImageValidation(t *testing.T) {
 	}{
 		"not json":           {`[1,2]`, 400, "", "", "invalid request body"},
 		"a negative seed":    {`{"model":"mock-image","prompt":"a boat","seed":-1}`, 400, "", "", "invalid request body"},
+		"a seed over 2^53-1": {`{"model":"mock-image","prompt":"a boat","seed":9007199254740992}`, 400, "invalid_seed", "seed", "seed must be between 1 and 9007199254740991"},
+		"a huge seed":        {`{"model":"mock-image","prompt":"a boat","seed":18446744073709551615}`, 400, "invalid_seed", "seed", "9007199254740991"},
 		"no model":           {`{"prompt":"a boat"}`, 400, "", "model", "model is required: the id or flock/ alias of a model of kind image"},
 		"unknown model":      {`{"model":"nope","prompt":"a boat"}`, 404, "model_not_found", "", `"nope"`},
 		"a chat model":       {`{"model":"mock-8b-instruct","prompt":"a boat"}`, 404, "model_not_found", "", "use POST /v1/chat/completions"},
@@ -495,8 +535,10 @@ func TestImageValidation(t *testing.T) {
 			t.Errorf("%s: %d code %q param %q %q, want %d code %q param %q with %q", name, resp.StatusCode, e.Error.Code, e.Error.Param, e.Error.Message, tc.status, tc.code, tc.param, tc.inside)
 		}
 	}
-	if resp, raw := srv.post(t, "/v1/images/generations", `{"model":"mock-image","prompt":"`+long[:8000]+`","negative_prompt":"`+long[:8000]+`","size":"256x256"}`); resp.StatusCode != http.StatusOK {
-		t.Errorf("a prompt and a negative prompt of exactly 4000 code points: status %d: %.200s", resp.StatusCode, raw)
+	// The limits themselves are inside: 4000 code points each, and the
+	// largest seed.
+	if resp, raw := srv.post(t, "/v1/images/generations", `{"model":"mock-image","prompt":"`+long[:8000]+`","negative_prompt":"`+long[:8000]+`","size":"256x256","seed":9007199254740991}`); resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"seed":9007199254740991`) {
+		t.Errorf("a prompt and a negative prompt of exactly 4000 code points with seed 2^53-1: status %d: %.200s", resp.StatusCode, raw[max(len(raw)-120, 0):])
 	}
 	if recent := srv.eng.Requests().Recent(0); len(recent) != 1 {
 		t.Errorf("%d requests ran, want only the valid one", len(recent))

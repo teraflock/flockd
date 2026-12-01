@@ -41,9 +41,17 @@ const (
 	maxMediaBody   = 1 << 20 // far above the longest valid request
 )
 
-// maxPickedSeed bounds a seed picked here to 1..2^53-1: every JSON
-// client reads it back exactly, and it is never 0.
-const maxPickedSeed = 1<<53 - 1
+// maxSeed is the largest seed: 2^53-1, which every JSON client reads
+// back exactly. A seed picked here is in 1..maxSeed (never 0), and one a
+// request gives must be too.
+const maxSeed = 1<<53 - 1
+
+// speechWriteTimeout is how long one write of audio to the client may
+// take. A client that stops reading must not hold the model's one slot
+// for as long as it likes: when a write is not taken in this time the
+// response is dropped and the request is stopped at the runtime. A var
+// so tests can shorten it.
+var speechWriteTimeout = 30 * time.Second
 
 // servedModel is what the node knows about a model a request names: what
 // it is served for and, for a media model, what it offers.
@@ -239,6 +247,7 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	// After it, the body is the file: a failure can only cut it short.
 	started := false
 	fl, _ := w.(http.Flusher)
+	rc := http.NewResponseController(w)
 	for {
 		chunk, rerr := stream.Recv()
 		if rerr == nil && chunk.Err != "" {
@@ -265,8 +274,14 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 				started = true
 			}
+			// Each write has its own deadline (where the connection can
+			// have one): see speechWriteTimeout.
+			_ = rc.SetWriteDeadline(time.Now().Add(speechWriteTimeout))
 			if _, err := w.Write(p.Data); err != nil {
-				return // the client is gone; closing the stream stops the runtime
+				// The client is gone, or is not taking the bytes. Either
+				// way: stop (closing the stream stops the runtime) and
+				// cut the connection rather than leave a short file.
+				panic(http.ErrAbortHandler)
 			}
 			if fl != nil {
 				fl.Flush()
@@ -378,8 +393,13 @@ func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) 
 	if req.Seed != nil {
 		seed = *req.Seed
 	}
+	if seed > maxSeed {
+		writeParamError(w, http.StatusBadRequest, "invalid_seed", "seed",
+			fmt.Sprintf("seed must be between 1 and %d (omit it, or send 0, to have one picked)", uint64(maxSeed)))
+		return
+	}
 	if seed == 0 {
-		seed = uint64(rand.Int63n(maxPickedSeed)) + 1 //nolint:gosec // a generation seed, not a secret
+		seed = uint64(rand.Int63n(maxSeed)) + 1 //nolint:gosec // a generation seed, not a secret
 	}
 
 	creq := rt.CompletionRequest{

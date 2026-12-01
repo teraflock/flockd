@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image"
 	_ "image/png"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -282,6 +283,69 @@ func TestMediaKeepaliveAndSplit(t *testing.T) {
 	}
 	if !m.last.GetDone() || m.last.GetUsage().GetOutputPixels() != 64 {
 		t.Errorf("last chunk %+v", m.last)
+	}
+}
+
+// piecesEngine answers with data pieces of the given sizes.
+type piecesEngine struct{ sizes []int }
+
+func (e piecesEngine) Complete(context.Context, rt.CompletionRequest) (rt.TokenStream, error) {
+	ch := make(chan rt.Chunk, len(e.sizes)+1)
+	for n, size := range e.sizes {
+		p := &rt.MediaPiece{Data: bytes.Repeat([]byte{byte(n + 1)}, size)}
+		if n == 0 {
+			p.MIME, p.Info = "image/png", &rt.MediaInfo{Width: 8, Height: 8}
+		}
+		ch <- rt.Chunk{Media: p}
+	}
+	ch <- rt.Chunk{Done: true, Usage: &rt.Usage{OutputImages: 1}}
+	close(ch)
+	return rt.NewChanStream(ch, nil), nil
+}
+
+// No MediaChunk ever carries more than 256 KiB, at the boundary exactly:
+// the coordinator fails a dispatch that sends a larger one. A piece of
+// exactly the bound is one chunk; one byte more is two.
+func TestMediaChunkNeverExceedsTheBound(t *testing.T) {
+	const bound = 256 << 10
+	if rt.MediaPieceMax != bound {
+		t.Fatalf("MediaPieceMax = %d, the wire's bound is %d", rt.MediaPieceMax, bound)
+	}
+	sizes := []int{bound, bound + 1, bound - 1, 1, 3*bound + 5, 2 * bound}
+	h := newHarness(t, func(o *tunnel.Options) { o.Engine = piecesEngine{sizes: sizes} })
+	_, acks, chunks, err := h.coord.DispatchMedia(fakecoord.MediaOpts{ModelID: "any", Image: imageInput(8, 8)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted(t, acks)
+	m := collectMedia(t, chunks, 10*time.Second) // fails on any chunk over the bound
+	var got, want []int
+	total := 0
+	for _, c := range m.chunks {
+		if n := len(c.GetData()); n > 0 {
+			got = append(got, n)
+		}
+	}
+	for _, size := range sizes {
+		total += size
+		for ; size > bound; size -= bound {
+			want = append(want, bound)
+		}
+		want = append(want, size)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("chunk sizes %v, want %v", got, want)
+	}
+	// Every byte arrives, in order.
+	off := 0
+	for n, size := range sizes {
+		if !bytes.Equal(m.data[off:off+size], bytes.Repeat([]byte{byte(n + 1)}, size)) {
+			t.Fatalf("piece %d did not arrive whole and in order", n)
+		}
+		off += size
+	}
+	if len(m.data) != total || !m.last.GetDone() {
+		t.Errorf("got %d bytes of %d, last chunk %+v", len(m.data), total, m.last)
 	}
 }
 

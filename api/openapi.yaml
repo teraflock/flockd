@@ -713,7 +713,9 @@ paths:
       responses:
         "200":
           description: >-
-            The audio file, streamed. `Content-Type` is that of the format
+            The audio file, streamed (a client that stops reading is
+            dropped after 30 s without taking a write, and the request is
+            stopped). `Content-Type` is that of the format
             asked for (`audio/wav`, `audio/pcm`, `audio/mpeg`, `audio/ogg`,
             `audio/flac`); `X-Flock-Request-Id` names the request and
             `X-Flock-Node` the node. A failure after the first bytes
@@ -809,7 +811,8 @@ paths:
             nothing on the mesh hosts files), `unsupported_format`
             (`output_format`); no code for a missing `model` or `prompt`
             (`error.param` names it), a `seed` that is not a non-negative
-            integer, or a body that is not JSON.
+            integer, or a body that is not JSON. `invalid_seed`: a `seed`
+            above 2^53 - 1.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

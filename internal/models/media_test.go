@@ -37,7 +37,7 @@ models:
       voices: [af_heart, af_bella, am_adam]
       formats: [wav, pcm]
       sample_rate: 24000
-      price_per_mchar: 0
+      price_per_mchar: 0.65   # USD, fractional: the daemon does not bill and must not trip on it
     files:
       - {role: voices, url: "https://example.test/kokoro/voices-v1.0.bin", sha256: cccc, size_bytes: 200}
   - id: flux.1-schnell-q4_0
@@ -55,7 +55,7 @@ models:
       steps: 4
       guidance: 1.0
       formats: [png, jpeg]
-      price_per_megapixel: 0
+      price_per_megapixel: 0.0035
     files:
       - {role: vae, url: "https://example.test/flux/ae.safetensors", sha256: eeee, size_bytes: 300}
       - {role: clip_l, url: "https://example.test/flux/clip_l.safetensors", sha256: ffff, size_bytes: 400}

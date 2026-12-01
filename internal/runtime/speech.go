@@ -14,11 +14,13 @@ import (
 // answers POST /v1/audio/speech with the audio file as the response body:
 // the generic media adapter, and llama.cpp's own server.
 
-// MaxAudioBytes bounds one speech result. The longest input the API takes
-// (4,096 characters) is a few minutes of audio, some tens of megabytes
-// uncompressed; a runtime that sends more than this is not answering the
-// request.
-const MaxAudioBytes = 512 << 20
+// MaxAudioBytes bounds one speech result: 64 MiB, the bound the mesh puts
+// on a speech file (proto design note 2026-11-30-media-output). The
+// longest input the API takes (4,096 characters) is a few minutes of
+// audio, some tens of megabytes uncompressed; a runtime that sends more
+// is not answering the request, and failing here says so plainly instead
+// of leaving it to the coordinator to fail the dispatch.
+const MaxAudioBytes = 64 << 20
 
 // ErrNoMediaData is a runtime answering a media request with nothing.
 var ErrNoMediaData = errors.New("the runtime answered with no data")
