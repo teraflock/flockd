@@ -183,6 +183,11 @@ func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec
 	if err := checkBuildSupports(buildID, m); err != nil {
 		return nil, err
 	}
+	if m.Speech != nil {
+		if err := checkSpeechFiles(m); err != nil {
+			return nil, err
+		}
+	}
 	port, err := supervise.EphemeralPort()
 	if err != nil {
 		return nil, fmt.Errorf("llamacpp: %w", err)
@@ -207,11 +212,17 @@ func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec
 		baseURL: url,
 		client:  &http.Client{}, // no timeout: streams are long-lived; ctx governs
 	}
-	// A speech model may ship its second file in the projector's slot;
-	// that makes it no vision model.
-	if m.Speech == nil {
-		inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
+	if m.Speech != nil {
+		// A speech model's second file sits in the projector's slot, which
+		// makes it no vision model. Healthy is not enough for it: the
+		// server must say it speaks, or the load has failed.
+		if err := probeSpeech(ctx, inst.client, url, m, a.logger()); err != nil {
+			sup.Stop(context.Background())
+			return nil, err
+		}
+		return inst, nil
 	}
+	inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
 	return inst, nil
 }
 
