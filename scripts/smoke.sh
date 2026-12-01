@@ -74,6 +74,30 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1
   -d '{"model":"mock-8b-instruct","state":"x","questions":{"a":{"type":"noul","instructions":"q"}}}')
 [ "$CODE" = "404" ] || fail "/v1/systemone on a chat model: expected 404, got $CODE"
 
+echo "==> POST /v1/audio/speech (the body is the audio file)"
+WAV="$DATA_DIR/hello.wav"
+CTYPE=$(curl -sf -o "$WAV" -w '%{content_type}' -X POST "http://127.0.0.1:$PORT/v1/audio/speech" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-speech","input":"Hello from the mesh.","voice":"af_heart"}')
+[ "$CTYPE" = "audio/wav" ] || fail "/v1/audio/speech content type: $CTYPE"
+[ "$(head -c 4 "$WAV")" = "RIFF" ] || fail "/v1/audio/speech did not return a WAV file"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/audio/speech" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-speech","input":"Hello.","voice":"nobody"}')
+[ "$CODE" = "400" ] || fail "/v1/audio/speech with an unknown voice: expected 400, got $CODE"
+
+echo "==> POST /v1/images/generations (b64_json, the seed echoed)"
+IMG=$(curl -sf -X POST "http://127.0.0.1:$PORT/v1/images/generations" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-image","prompt":"a lighthouse at dusk","size":"256x256","seed":7}')
+echo "$IMG" | grep -q '"b64_json":"iVBORw0KGgo' || fail "/v1/images/generations did not return a PNG: ${IMG:0:200}"
+echo "$IMG" | grep -q '"seed":7' || fail "/v1/images/generations seed: ${IMG:0:200}"
+echo "$IMG" | grep -q '"usage":{"images":1,"megapixels":0.07}' || fail "/v1/images/generations usage: ${IMG: -80}"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-image","messages":[{"role":"user","content":"hi"}]}')
+[ "$CODE" = "404" ] || fail "chat on an image model: expected 404, got $CODE"
+
 TOKEN=$(cat "$DATA_DIR/local_api_token")
 
 echo "==> /api/v1 auth enforcement"

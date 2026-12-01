@@ -55,6 +55,9 @@ artifact_signing_key = ""
 require_signature = true
 # Synthetic generation speed for kind=mock (tests, demos).
 mock_tokens_per_sec = 120
+# How long the mock takes to "generate" an image (kind=mock): the request
+# reports progress step by step for this long, then returns the image.
+mock_image_delay = "2s"
 # Context and slots are planned per load from the memory budget: after
 # room is made for the smallest acceptable layout, spare memory is spent
 # on context (up to max_context per request) across up to
@@ -269,6 +272,69 @@ login_url = "https://teraflock.ai/claim"   # the invite page; unused since `tera
   The tarball is verified against `sha256` before anything is unpacked;
   the daemon extracts `llama-server`, `LICENSE.llama.cpp` and `BUILDINFO`
   into `data_dir/runtimes/<runtime_build_id>/`.
+
+## Runtime families
+
+llama.cpp serves chat, embedding and decision models. Speech and image
+models (`POST /v1/audio/speech`, `POST /v1/images/generations`) run under
+other runtimes, each of them a **runtime family**: a server binary the
+daemon fetches, starts with the model, supervises and talks to over
+loopback, exactly as it does llama-server. A catalog model names its
+family (`runtime:`; none means `llamacpp`).
+
+No family beyond llama.cpp is enabled by default. A node offers one by
+listing it:
+
+```toml
+# An empty table is enough: the family's pinned build comes from its own
+# manifest, published beside llama.cpp's
+# (.../runtimes/sdcpp/manifest.json), and is verified the same way
+# (sha256, and the cosign signature under require_signature).
+[runtime.families.sdcpp]
+
+# Development: run a binary you built instead of fetching one, as
+# llama_server_path does for llama.cpp.
+[runtime.families.kokoro]
+binary_path = "/opt/kokoros/target/release/koko"
+
+# A family's builds can be published elsewhere.
+# [runtime.families.sdcpp]
+# artifact_manifest_url = "https://builds.example.com/sdcpp/manifest.json"
+```
+
+The same keys as environment variables:
+`FLOCKD_RUNTIME__FAMILIES__SDCPP__BINARY_PATH=/opt/sd/sd-server`.
+
+| family | serves | runtime | state |
+|---|---|---|---|
+| `sdcpp` | image generation | stable-diffusion.cpp's `sd-server` | written from a hands-on spike on the server; tested against a fake that speaks its API |
+| `kokoro` | text to speech | Kokoros' `koko openai` | **provisional**: its command line and endpoints are not verified yet, and the daemon warns when it is enabled |
+
+What enabling a family does:
+
+- At start the daemon reads the family's manifest (nothing is downloaded)
+  and, when it lists a build for this machine, tells the coordinator the
+  node can run the family. The mesh places a speech or image model only
+  on nodes that run its family. A placement for a family the node does
+  not have is declined with the reason.
+- The runtime itself is downloaded, verified and unpacked into
+  `<data_dir>/runtimes/<family>/<build id>/` the first time a model of
+  the family is loaded.
+- A model of the family lives in `<data_dir>/models/<id>/` under its
+  upstream file names: the main file and its further files by role (the
+  voices of a speech model; the VAE and text encoders of an image model),
+  each verified against its own sha256. A file two models share is kept
+  once.
+- Memory admission charges such a model the loaded footprint its catalog
+  entry declares (`min_vram_mb` on a discrete GPU, the larger of
+  `min_ram_mb` and `min_vram_mb` elsewhere). It has no context or slots
+  to plan and serves one request at a time; `max_concurrent`,
+  `max_context` and the like do not apply to it.
+- `sdcpp` reads the weights on its first request, so a load ends with one
+  small warm-up generation; "loaded" means the model is in memory.
+
+Naming a family this daemon does not know refuses start-up, and so does a
+family named `llamacpp` or `mock`.
 
 ## Settings and the limits API
 

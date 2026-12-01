@@ -120,7 +120,58 @@ for await (const chunk of stream) {
 }
 ```
 
-`/v1/completions` and `/v1/embeddings` work too. To serve a **real model**,
+`/v1/completions` and `/v1/embeddings` work too.
+
+### Speech and images
+
+Two more OpenAI endpoints answer with a file instead of text: text to
+speech and image generation. The mock serves a fixture for each
+(`mock-speech`, `mock-image`), so both can be tried at once:
+
+```sh
+# Text to speech: the response body is the audio file, streamed.
+curl -s http://localhost:7777/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-speech","input":"Hello from the mesh.","voice":"af_heart"}' \
+  -o hello.wav
+
+# Image generation: one image, base64 in data[0].b64_json.
+curl -s http://localhost:7777/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock-image","prompt":"a lighthouse at dusk","size":"512x512","seed":7}' \
+  | python3 -c 'import sys,json,base64; open("lighthouse.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
+```python
+speech = client.audio.speech.create(model="mock-speech", voice="af_heart", input="Hello from the mesh.")
+speech.write_to_file("hello.wav")
+
+image = client.images.generate(model="mock-image", prompt="a lighthouse at dusk", size="512x512")
+```
+
+`GET /v1/models` says what each model is for (`kind`) and what a request
+may ask of it: a speech model's `voices` and `formats`, an image model's
+`sizes` and `default_size`. The contract is the mesh gateway's, validation
+and error codes included:
+
+| | `POST /v1/audio/speech` | `POST /v1/images/generations` |
+|---|---|---|
+| required | `model`, `input` (1 to 4096 characters), `voice` | `model`, `prompt` (1 to 4000 characters) |
+| optional | `response_format` (default `mp3` if the model produces it, else `wav`), `speed` (0.25 to 4.0) | `size` (default the model's), `seed`, `negative_prompt`, `output_format` (`png`, `jpeg`), `n` (only 1), `response_format` (only `b64_json`) |
+| answer | the audio file, written as it is produced | `{"created", "data":[{"b64_json"}], "seed", "usage":{"images","megapixels"}}` |
+| 400 codes | `input_too_long`, `invalid_voice`, `unsupported_format`, `invalid_speed` | `prompt_too_long`, `unsupported_size`, `unsupported_n`, `unsupported_response_format`, `unsupported_format` |
+
+Both answer `404 model_not_found` for a model of another kind (the message
+names the endpoint that serves it; the chat endpoints answer the same way
+for a speech or image model) and `422 invalid_input` when the runtime
+itself refuses the input. An image's steps and guidance are the model's
+and cannot be set. Closing the connection cancels the generation.
+
+Real speech and image models do not run under llama.cpp. Each needs its
+own **runtime family**, enabled per node in the config; see
+[Runtime families](docs/config.md#runtime-families).
+
+To serve a **real model**,
 point the daemon at a llama-server binary and a model catalog:
 
 ```toml
