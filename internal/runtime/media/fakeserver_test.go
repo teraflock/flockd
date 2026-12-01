@@ -49,7 +49,8 @@ type fakeStats struct {
 	Jobs          []map[string]any `json:"jobs"` // every submitted body, in order
 	JobsCancelled int              `json:"jobs_cancelled"`
 	JobsCompleted int              `json:"jobs_completed"`
-	MaxGenerating int              `json:"max_generating"` // most jobs generating at once
+	MaxGenerating int              `json:"max_generating"` // most generations running at once
+	MaxOpenJobs   int              `json:"max_open_jobs"`  // most jobs submitted and not yet ended
 	Loaded        bool             `json:"loaded"`         // the weights have been read
 	Unauthorized  int              `json:"unauthorized"`   // requests refused for their key
 }
@@ -61,7 +62,11 @@ const (
 )
 
 func fakeSpeechPCM(text string) []byte {
-	return make([]byte, fakeSampleRate*2*utf8.RuneCountInString(text)*fakeMSPerChar/1000)
+	pcm := make([]byte, fakeSampleRate*2*utf8.RuneCountInString(text)*fakeMSPerChar/1000)
+	for n := range pcm {
+		pcm[n] = byte(n * 7)
+	}
+	return pcm
 }
 
 func runFakeMediaServer(args []string) {
@@ -112,6 +117,7 @@ func runFakeMediaServer(args []string) {
 		mu       sync.Mutex
 		stats    = fakeStats{PID: os.Getpid(), Args: args}
 		genStart time.Time
+		running  int // generations on the OpenAI route right now
 	)
 	fail := func(w http.ResponseWriter, status int, body string) {
 		w.Header().Set("Content-Type", "application/json")
@@ -135,6 +141,7 @@ func runFakeMediaServer(args []string) {
 	var (
 		jobs       = map[string]*job{}
 		jobSeq     int
+		openJobs   int
 		generating int
 		oneAtATime sync.Mutex
 	)
@@ -168,9 +175,16 @@ func runFakeMediaServer(args []string) {
 		jobs[id] = j
 		stats.Jobs = append(stats.Jobs, req)
 		first := !stats.Loaded
+		openJobs++
+		stats.MaxOpenJobs = max(stats.MaxOpenJobs, openJobs)
 		mu.Unlock()
 
 		go func() {
+			defer func() {
+				mu.Lock()
+				openJobs--
+				mu.Unlock()
+			}()
 			set := func(f func()) {
 				mu.Lock()
 				f()
@@ -338,7 +352,14 @@ func runFakeMediaServer(args []string) {
 		stats.ImageStarted++
 		stats.LastImage = req
 		genStart = time.Now()
+		running++
+		stats.MaxGenerating = max(stats.MaxGenerating, running)
 		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			running--
+			mu.Unlock()
+		}()
 		switch {
 		case strings.HasPrefix(prompt, "refuse"):
 			fail(w, http.StatusUnprocessableEntity, `{"detail":"this prompt cannot be drawn"}`)

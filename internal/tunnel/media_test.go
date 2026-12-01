@@ -285,6 +285,41 @@ func TestMediaKeepaliveAndSplit(t *testing.T) {
 	}
 }
 
+// chattyEngine is a runtime that keeps reporting progress after its first
+// data piece.
+type chattyEngine struct{}
+
+func (chattyEngine) Complete(context.Context, rt.CompletionRequest) (rt.TokenStream, error) {
+	ch := make(chan rt.Chunk, 8)
+	ch <- rt.Chunk{Media: &rt.MediaPiece{ProgressPermille: 400}}
+	ch <- rt.Chunk{Media: &rt.MediaPiece{ProgressPermille: 200}} // going back
+	ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("first"), MIME: "audio/wav", Info: &rt.MediaInfo{SampleRate: 24000}}}
+	ch <- rt.Chunk{Media: &rt.MediaPiece{ProgressPermille: 900}} // after data
+	ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte(" second"), MIME: "audio/wav", Info: &rt.MediaInfo{SampleRate: 24000}}}
+	ch <- rt.Chunk{Done: true, Usage: &rt.Usage{InputCharacters: 5}}
+	close(ch)
+	return rt.NewChanStream(ch, nil), nil
+}
+
+// The order rules of the wire hold whatever the runtime does: progress
+// never goes back, there is none once data flows, and the type rides on
+// the first data chunk only.
+func TestMediaChunkOrderIsTheTunnels(t *testing.T) {
+	h := newHarness(t, func(o *tunnel.Options) { o.Engine = chattyEngine{} })
+	_, acks, chunks, err := h.coord.DispatchMedia(fakecoord.MediaOpts{ModelID: "any", Speech: speechInput("Hello", "af_heart")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted(t, acks)
+	m := collectMedia(t, chunks, 10*time.Second) // fails on progress after data, or a mime on a later chunk
+	if len(m.progress) != 2 || m.progress[0] != 400 || m.progress[1] != 400 {
+		t.Errorf("progress = %v, want 400 then 400 (never back to 200), and nothing after the data", m.progress)
+	}
+	if string(m.data) != "first second" || !m.last.GetDone() || m.last.GetUsage().GetInputCharacters() != 5 {
+		t.Errorf("data %q, last %+v", m.data, m.last)
+	}
+}
+
 // What the runtime refuses about the input itself is invalid_input: a
 // voice the model does not have (refused before any work) and a size it
 // cannot produce (refused in the stream). The answer is one MediaChunk

@@ -304,8 +304,10 @@ func TestSdcppOneGenerationAtATime(t *testing.T) {
 		}
 	}
 	st := stats(t, inst)
-	if st.MaxGenerating != 1 || st.JobsCompleted != 4 { // the warm-up and the three
-		t.Errorf("most jobs generating at once: %d (want 1); completed %d (want 4)", st.MaxGenerating, st.JobsCompleted)
+	// Not merely one generating at a time (the server sees to that): one
+	// job submitted at a time. The others never sat in its queue.
+	if st.MaxOpenJobs != 1 || st.JobsCompleted != 4 { // the warm-up and the three
+		t.Errorf("most jobs at the runtime at once: %d (want 1); completed %d (want 4)", st.MaxOpenJobs, st.JobsCompleted)
 	}
 }
 

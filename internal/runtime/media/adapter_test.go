@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,15 +204,19 @@ func TestSpeechPCM(t *testing.T) {
 }
 
 // Audio is relayed while the runtime is still writing it: the first piece
-// is out before the runtime has finished the file.
+// is out before the runtime has finished the file. And a piece, once
+// handed over, is the reader's: what the runtime writes next does not
+// change it.
 func TestSpeechIsRelayedAsItArrives(t *testing.T) {
+	head := rt.PCM16WAV(bytes.Repeat([]byte{0x11}, 4800), fakeSampleRate, 1)
+	tail := bytes.Repeat([]byte{0x22}, 4800)
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "audio/wav")
-		_, _ = w.Write(rt.PCM16WAV(make([]byte, 4800), fakeSampleRate, 1))
+		_, _ = w.Write(head)
 		w.(http.Flusher).Flush()
 		<-release
-		_, _ = w.Write(make([]byte, 4800))
+		_, _ = w.Write(tail)
 	}))
 	defer srv.Close()
 	inst := direct(srv.URL, fakeFamily(), speechModel(t))
@@ -226,14 +231,14 @@ func TestSpeechIsRelayedAsItArrives(t *testing.T) {
 		t.Fatalf("first piece: %d bytes, mime %q", len(first.Data), first.MIME)
 	}
 	close(release) // only now does the runtime write the rest
-	total := len(first.Data)
+	got := [][]byte{first.Data}
 	for {
 		c, err := stream.Recv()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.Media != nil {
-			total += len(c.Media.Data)
+		if c.Media != nil && len(c.Media.Data) > 0 {
+			got = append(got, c.Media.Data)
 		}
 		if c.Done {
 			if c.Usage == nil || c.Usage.OutputAudioMS != 200 {
@@ -242,8 +247,10 @@ func TestSpeechIsRelayedAsItArrives(t *testing.T) {
 			break
 		}
 	}
-	if total != 44+9600 {
-		t.Errorf("relayed %d bytes, want %d", total, 44+9600)
+	// Joined only now, after every later read: the first piece must still
+	// be what the runtime wrote first.
+	if all := bytes.Join(got, nil); !bytes.Equal(all, append(append([]byte(nil), head...), tail...)) {
+		t.Errorf("relayed %d bytes that are not the file the runtime wrote (%d bytes)", len(all), len(head)+len(tail))
 	}
 }
 
@@ -665,6 +672,32 @@ func b64(b []byte) string {
 	enc := json.NewEncoder(&buf)
 	_ = enc.Encode(b) // a []byte encodes as a base64 string
 	return strings.Trim(strings.TrimSpace(buf.String()), `"`)
+}
+
+// A family that takes one request at a time is sent one at a time,
+// whatever its request style: the others wait in the adapter.
+func TestMaxConcurrentIsHeldByTheAdapter(t *testing.T) {
+	d := fakeFamily("--image-delay", "150ms")
+	d.MaxConcurrent = 1
+	inst := load(t, fakeAdapter(t, d), imageModel(t))
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for n := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[n] = drain(t, inst, picture("a boat", 64, 64, "png"))
+		}()
+	}
+	wg.Wait()
+	for n, err := range errs {
+		if err != nil {
+			t.Errorf("request %d: %v", n, err)
+		}
+	}
+	if st := stats(t, inst); st.MaxGenerating != 1 || st.ImageFinished != 3 {
+		t.Errorf("most generations at the runtime at once: %d (want 1); finished %d (want 3)", st.MaxGenerating, st.ImageFinished)
+	}
 }
 
 // The instance says which family and build it runs, for
