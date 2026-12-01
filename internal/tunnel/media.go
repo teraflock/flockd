@@ -32,14 +32,15 @@ func speechFromProto(in *typesv1.SpeechInput) *rt.SpeechRequest {
 
 func imageFromProto(in *typesv1.ImageInput) *rt.ImageRequest {
 	return &rt.ImageRequest{
-		Prompt:         in.GetPrompt(),
-		NegativePrompt: in.GetNegativePrompt(),
-		Width:          int(in.GetWidth()),
-		Height:         int(in.GetHeight()),
-		Steps:          int(in.GetSteps()),
-		Guidance:       in.GetGuidance(),
-		Seed:           in.GetSeed(),
-		Format:         in.GetFormat(),
+		Prompt:            in.GetPrompt(),
+		NegativePrompt:    in.GetNegativePrompt(),
+		Width:             int(in.GetWidth()),
+		Height:            int(in.GetHeight()),
+		Steps:             int(in.GetSteps()),
+		Guidance:          in.GetGuidance(),
+		DistilledGuidance: in.GetDistilledGuidance(),
+		Seed:              in.GetSeed(),
+		Format:            in.GetFormat(),
 	}
 }
 

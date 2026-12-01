@@ -54,6 +54,7 @@ models:
       default_size: "1024x1024"
       steps: 4
       guidance: 1.0
+      distilled_guidance: 3.5
       formats: [png, jpeg]
       price_per_megapixel: 0.0035
     files:
@@ -90,7 +91,7 @@ func TestCatalogMediaFields(t *testing.T) {
 		t.Error("a model has the description of a kind it is not")
 	}
 	im := img.ImageModel()
-	if im == nil || strings.Join(im.Sizes, ",") != "512x512,1024x1024" || im.DefaultSize != "1024x1024" || im.Steps != 4 || im.Guidance != 1 || strings.Join(im.Formats, ",") != "png,jpeg" {
+	if im == nil || strings.Join(im.Sizes, ",") != "512x512,1024x1024" || im.DefaultSize != "1024x1024" || im.Steps != 4 || im.Guidance != 1 || im.DistilledGuidance != 3.5 || strings.Join(im.Formats, ",") != "png,jpeg" {
 		t.Errorf("image model %+v", im)
 	}
 

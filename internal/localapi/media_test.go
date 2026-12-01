@@ -90,6 +90,9 @@ func newMediaServer(t *testing.T, mock *rt.MockRuntime, gov *governor.Governor, 
 		if id == "speech-mp3" {
 			spec.Speech.Formats = []string{"wav", "mp3"}
 		}
+		if id == "image-capture" {
+			spec.Image.DistilledGuidance = 3.5 // a guidance-distilled model
+		}
 		eng.Register(spec, inst)
 	}
 	s := New(Deps{Engine: eng, Governor: gov, Log: quietLog(), NodeID: "node-test", Version: "test", Standalone: true, Token: testToken})
@@ -207,6 +210,7 @@ func TestSpeechValidation(t *testing.T) {
 		"a decision model":    {`{"model":"laya","input":"Hello.","voice":"af_heart"}`, 404, "model_not_found", "", "use POST /v1/systemone"},
 		"no input":            {`{"model":"mock-speech","voice":"af_heart"}`, 400, "", "input", "input is required: the text to speak, 1 to 4096 characters"},
 		"empty input":         {`{"model":"mock-speech","input":"","voice":"af_heart"}`, 400, "", "input", "input is required"},
+		"white space only":    {`{"model":"mock-speech","input":" \n\t ","voice":"af_heart"}`, 400, "", "input", "input is required"},
 		"input too long":      {`{"model":"mock-speech","input":"` + long + `","voice":"af_heart"}`, 400, "input_too_long", "input", "input is 4097 characters; the limit is 4096"},
 		"no voice":            {`{"model":"mock-speech","input":"Hello."}`, 400, "invalid_voice", "voice", "voice is required: one of af_heart, af_bella, am_adam"},
 		"unknown voice":       {`{"model":"mock-speech","input":"Hello.","voice":"alloy"}`, 400, "invalid_voice", "voice", `voice "alloy" is not one of mock-speech's voices: af_heart, af_bella, am_adam`},
@@ -483,20 +487,21 @@ func TestImageGeneration(t *testing.T) {
 	}
 }
 
-// Steps and guidance are the model's: whatever a request says, the
-// runtime gets the catalog's values, with everything else resolved.
+// Steps and both guidance values are the model's: whatever a request
+// says, the runtime gets the catalog's values, with everything else
+// resolved.
 func TestImageRequestIsResolvedFromTheModel(t *testing.T) {
 	capture := &scripted{chunks: func(_ context.Context, ch chan<- rt.Chunk) {
 		ch <- rt.Chunk{Media: &rt.MediaPiece{Data: []byte("png bytes"), MIME: "image/png"}}
 		ch <- rt.Chunk{Done: true, Usage: &rt.Usage{OutputImages: 1}}
 	}}
 	srv := newMediaServer(t, rt.NewMockRuntime(0), nil, map[string]rt.Instance{"image-capture": capture})
-	out, img := srv.image(t, `{"model":"image-capture","prompt":"a boat","negative_prompt":"blurry","size":"256x256","seed":99,"steps":50,"guidance":9.5,"cfg_scale":9.5,"quality":"hd","user":"u1"}`)
+	out, img := srv.image(t, `{"model":"image-capture","prompt":"a boat","negative_prompt":"blurry","size":"256x256","seed":99,"steps":50,"guidance":9.5,"cfg_scale":9.5,"distilled_guidance":9.5,"quality":"hd","user":"u1"}`)
 	if string(img) != "png bytes" || out.Seed != 99 {
 		t.Fatalf("response %+v / %q", out, img)
 	}
 	got := capture.got.Load()
-	want := rt.ImageRequest{Prompt: "a boat", NegativePrompt: "blurry", Width: 256, Height: 256, Steps: 4, Guidance: 1.0, Seed: 99, Format: "png"}
+	want := rt.ImageRequest{Prompt: "a boat", NegativePrompt: "blurry", Width: 256, Height: 256, Steps: 4, Guidance: 1.0, DistilledGuidance: 3.5, Seed: 99, Format: "png"}
 	if got.Kind != rt.KindImage || got.Model != "image-capture" || *got.Image != want {
 		t.Errorf("runtime request %+v, want %+v", *got.Image, want)
 	}

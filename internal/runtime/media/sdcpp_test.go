@@ -175,6 +175,22 @@ func TestSdcppEndToEnd(t *testing.T) {
 	if sample["sample_steps"] != 4.0 || guidance["txt_cfg"] != 1.0 {
 		t.Errorf("sample_params %v", sample)
 	}
+	// A model with no distilled guidance sends none: the server's own
+	// stays in force.
+	if _, sent := guidance["distilled_guidance"]; sent {
+		t.Errorf("distilled_guidance sent for a model that has none: %v", guidance)
+	}
+	// A guidance-distilled model's value travels with every request.
+	distilled := picture("a lighthouse, distilled", 64, 64, "png")
+	distilled.Image.DistilledGuidance = 3.5
+	if _, err := drain(t, inst, distilled); err != nil {
+		t.Fatal(err)
+	}
+	st = stats(t, inst)
+	sample, _ = st.Jobs[len(st.Jobs)-1]["sample_params"].(map[string]any)
+	if guidance, _ = sample["guidance"].(map[string]any); guidance["txt_cfg"] != 1.0 || guidance["distilled_guidance"] != 3.5 {
+		t.Errorf("a guidance-distilled model's guidance: %v", guidance)
+	}
 	if st.Unauthorized != 0 || st.ImageStarted != 0 {
 		t.Errorf("unauthorized %d, OpenAI-route generations %d: want neither", st.Unauthorized, st.ImageStarted)
 	}

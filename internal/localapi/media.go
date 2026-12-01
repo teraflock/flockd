@@ -195,7 +195,9 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch n := utf8.RuneCountInString(req.Input); {
-	case n == 0:
+	case strings.TrimSpace(req.Input) == "":
+		// White space only is no text either: a speech runtime answers it
+		// with a stretch of silence, which nobody asked for.
 		writeParamError(w, http.StatusBadRequest, "", "input", "input is required: the text to speak, 1 to 4096 characters")
 		return
 	case n > maxSpeechInput:
@@ -407,7 +409,7 @@ func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) 
 		Image: &rt.ImageRequest{
 			Prompt: req.Prompt, NegativePrompt: req.NegativePrompt, Width: width, Height: height,
 			// The model's catalog values: a request cannot set them.
-			Steps: model.image.Steps, Guidance: model.image.Guidance,
+			Steps: model.image.Steps, Guidance: model.image.Guidance, DistilledGuidance: model.image.DistilledGuidance,
 			Seed: seed, Format: format,
 		},
 	}

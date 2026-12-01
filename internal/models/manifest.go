@@ -95,7 +95,9 @@ type CatalogImage struct {
 	DefaultSize string   `yaml:"default_size" json:"default_size"`
 	Steps       int      `yaml:"steps" json:"steps"`
 	Guidance    float64  `yaml:"guidance" json:"guidance"`
-	Formats     []string `yaml:"formats" json:"formats"`
+	// DistilledGuidance is optional: guidance-distilled models (FLUX) only.
+	DistilledGuidance float64  `yaml:"distilled_guidance" json:"distilled_guidance,omitempty"`
+	Formats           []string `yaml:"formats" json:"formats"`
 }
 
 // CatalogFile is one further pinned file of a model, with the role the
@@ -256,7 +258,8 @@ func (m CatalogModel) ImageModel() *rt.ImageModel {
 		return nil
 	}
 	return &rt.ImageModel{Sizes: slices.Clone(m.Image.Sizes), DefaultSize: m.Image.DefaultSize,
-		Steps: m.Image.Steps, Guidance: m.Image.Guidance, Formats: slices.Clone(m.Image.Formats)}
+		Steps: m.Image.Steps, Guidance: m.Image.Guidance, DistilledGuidance: m.Image.DistilledGuidance,
+		Formats: slices.Clone(m.Image.Formats)}
 }
 
 // protoKind is the wire spelling of the entry's kind; UNSPECIFIED for one

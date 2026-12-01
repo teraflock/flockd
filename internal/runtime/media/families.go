@@ -154,21 +154,25 @@ func sdWarmUp(m rt.ModelSpec) *rt.ImageRequest {
 		return nil
 	}
 	return &rt.ImageRequest{Prompt: "warm-up", Width: width, Height: height, Steps: 1,
-		Guidance: m.Image.Guidance, Seed: 1, Format: m.Image.Formats[0]}
+		Guidance: m.Image.Guidance, DistilledGuidance: m.Image.DistilledGuidance, Seed: 1, Format: m.Image.Formats[0]}
 }
 
 // sdSubmit is POST /sdcpp/v1/img_gen. Steps and guidance travel with the
 // request (sample_params): left out, the server uses its own (20 steps,
 // cfg 7), which is another image. The catalog's guidance is the
-// classifier-free guidance scale, txt_cfg. distilled_guidance, the input
-// of models such as FLUX (whose cfg stays 1), is not sent: the wire has
-// no field for it yet, and the server's default (3.5) applies. The
+// classifier-free guidance scale, txt_cfg; distilled_guidance, the input
+// of guidance-distilled models such as FLUX (whose cfg stays 1), is sent
+// when the catalog gives one and left to the server otherwise. The
 // sampler and scheduler are the server's defaults for the model family,
 // the same on every node of one build; the same seed gave the same bytes
 // across restarts and reloads. The seed is a signed 64-bit integer there
 // (0 is a seed like any other; a negative one means "random"): a seed of
 // 2^63 or more is refused with a 400.
 func sdSubmit(_ rt.ModelSpec, req *rt.ImageRequest) (string, map[string]any) {
+	guidance := map[string]any{"txt_cfg": req.Guidance}
+	if req.DistilledGuidance > 0 {
+		guidance["distilled_guidance"] = req.DistilledGuidance
+	}
 	body := map[string]any{
 		"prompt":      req.Prompt,
 		"width":       req.Width,
@@ -177,7 +181,7 @@ func sdSubmit(_ rt.ModelSpec, req *rt.ImageRequest) (string, map[string]any) {
 		"batch_count": 1,
 		"sample_params": map[string]any{
 			"sample_steps": req.Steps,
-			"guidance":     map[string]any{"txt_cfg": req.Guidance},
+			"guidance":     guidance,
 		},
 		"output_format": req.Format,
 		// Nothing about this node goes into the file, and no previews

@@ -49,13 +49,18 @@ type SpeechModel struct {
 }
 
 // ImageModel is what an image model offers, from its catalog entry. Steps
-// and Guidance are the model's fixed values: a request cannot change them.
+// and both guidance values are the model's fixed values: a request cannot
+// change them.
 type ImageModel struct {
 	Sizes       []string // "<width>x<height>"
 	DefaultSize string
 	Steps       int
-	Guidance    float64
-	Formats     []string // of "png", "jpeg"
+	Guidance    float64 // the classifier-free scale
+	// DistilledGuidance is the guidance of a guidance-distilled model (the
+	// FLUX family), which keeps Guidance at 1 and takes this instead. 0 =
+	// the model does not use it and the runtime is not sent one.
+	DistilledGuidance float64
+	Formats           []string // of "png", "jpeg"
 }
 
 // ModelFile is one further file of a model, with the role the runtime
@@ -82,8 +87,10 @@ type ImageRequest struct {
 	Width, Height  int
 	Steps          int
 	Guidance       float64
-	Seed           uint64
-	Format         string // "png" or "jpeg"
+	// DistilledGuidance: see ImageModel. 0 = not sent to the runtime.
+	DistilledGuidance float64
+	Seed              uint64
+	Format            string // "png" or "jpeg"
 }
 
 // MediaPiece is one unit of a media result: the next piece of the file

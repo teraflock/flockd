@@ -531,9 +531,9 @@ func TestMediaDispatchCarriesTheInput(t *testing.T) {
 	}
 
 	req = dispatch(fakecoord.MediaOpts{ModelID: "flux", Image: &typesv1.ImageInput{
-		Prompt: "a boat", NegativePrompt: "blurry", Width: 768, Height: 512, Steps: 4, Guidance: 3.5, Seed: 1 << 40, Format: "jpeg"}})
+		Prompt: "a boat", NegativePrompt: "blurry", Width: 768, Height: 512, Steps: 4, Guidance: 1, DistilledGuidance: 3.5, Seed: 1 << 40, Format: "jpeg"}})
 	if req.Kind != rt.KindImage || req.Speech != nil ||
-		*req.Image != (rt.ImageRequest{Prompt: "a boat", NegativePrompt: "blurry", Width: 768, Height: 512, Steps: 4, Guidance: 3.5, Seed: 1 << 40, Format: "jpeg"}) {
+		*req.Image != (rt.ImageRequest{Prompt: "a boat", NegativePrompt: "blurry", Width: 768, Height: 512, Steps: 4, Guidance: 1, DistilledGuidance: 3.5, Seed: 1 << 40, Format: "jpeg"}) {
 		t.Errorf("image request: %+v / %+v", req, req.Image)
 	}
 }
