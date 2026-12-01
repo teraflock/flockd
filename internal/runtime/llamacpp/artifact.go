@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -69,8 +70,25 @@ const (
 )
 
 // Fetcher downloads, SHA-verifies, signature-verifies and unpacks the
-// pinned llama-server build.
+// pinned build of a runtime: llama-server, or the server binary of
+// another runtime family (Family, Binary). The manifest format, the
+// sha256 and signature checks, the trust stamps and the cache are the
+// same for every family.
 type Fetcher struct {
+	// Family is the runtime family this Fetcher serves; "" is llama.cpp.
+	// Another family's builds are published under their own manifest
+	// (.../runtimes/<family>/manifest.json) and cached under
+	// CacheDir/<family>/, so two families can never collide on a build id.
+	Family string
+	// Binary is the base name of the family's server executable inside
+	// the tarball, without ".exe"; "" is llama-server.
+	Binary string
+	// Sidecars are base-name patterns (path.Match) of further files a
+	// family's tarball carries beside the binary and cannot run without
+	// (a shared library it links). They are covered by the same tarball
+	// sha256 and signature as the binary. Unused by llama.cpp.
+	Sidecars []string
+
 	// ManifestURL points at the ArtifactManifest JSON. Required unless
 	// BinaryPath overrides fetching entirely.
 	ManifestURL string
@@ -138,12 +156,15 @@ func (f *Fetcher) Resolve(ctx context.Context, accels ...string) (Selection, err
 func (f *Fetcher) resolve(ctx context.Context, accels ...string) (Selection, *Artifact, error) {
 	if f.BinaryPath != "" {
 		if _, err := os.Stat(f.BinaryPath); err != nil {
-			return Selection{}, nil, fmt.Errorf("llamacpp: configured llama_server_path: %w", err)
+			return Selection{}, nil, f.errorf("configured %s: %w", f.binaryPathKey(), err)
 		}
-		return Selection{Path: f.BinaryPath, BuildID: localBinaryBuildID, Reason: "configured llama_server_path"}, nil, nil
+		return Selection{Path: f.BinaryPath, BuildID: localBinaryBuildID, Reason: "configured " + f.binaryPathKey()}, nil, nil
 	}
 	if f.ManifestURL == "" {
-		return Selection{}, nil, errNoRuntimeConfigured
+		if f.llama() {
+			return Selection{}, nil, errNoRuntimeConfigured
+		}
+		return Selection{}, nil, f.errorf("no runtime binary available: set runtime.families.%s.binary_path to an existing %s binary or runtime.families.%s.artifact_manifest_url to a pinned build manifest", f.Family, f.binaryName(), f.Family)
 	}
 	man, err := f.fetchManifest(ctx)
 	if err != nil {
@@ -151,7 +172,7 @@ func (f *Fetcher) resolve(ctx context.Context, accels ...string) (Selection, *Ar
 	}
 	art, err := man.pick(runtime.GOOS, runtime.GOARCH, accels...)
 	if err != nil {
-		return Selection{}, nil, err
+		return Selection{}, nil, f.retag(err)
 	}
 	if err := f.checkAdvertisedSignature(art); err != nil {
 		return Selection{}, nil, err
@@ -169,8 +190,8 @@ func (f *Fetcher) resolve(ctx context.Context, accels ...string) (Selection, *Ar
 // was trusted under a policy at least as strict as today's; trust is
 // reported whenever an extract is present, for the re-fetch log line.
 func (f *Fetcher) cachedExtract(buildID string, art Artifact) (path, trust string, ok bool) {
-	dir := filepath.Join(f.CacheDir, buildID)
-	path = filepath.Join(dir, binaryName())
+	dir := f.buildDir(buildID)
+	path = filepath.Join(dir, f.binaryName())
 	sha, err := os.ReadFile(filepath.Join(dir, stampSHA256))
 	if err != nil || strings.TrimSpace(string(sha)) != art.SHA256 {
 		return path, "", false
@@ -265,7 +286,7 @@ func readTrustStamp(dir string) string {
 // `tera up` reports it before installing a unit) and EnsureSelection.
 func (f *Fetcher) checkAdvertisedSignature(a Artifact) error {
 	if f.RequireSignature && a.CosignSignatureURL == "" {
-		return fmt.Errorf("llamacpp: manifest advertises no cosign signature for %s/%s %s (%s); refusing (runtime.require_signature=true)", a.OS, a.Arch, a.Accel, a.URL)
+		return f.errorf("manifest advertises no cosign signature for %s/%s %s (%s); refusing (runtime.require_signature=true)", a.OS, a.Arch, a.Accel, a.URL)
 	}
 	return nil
 }
@@ -314,35 +335,35 @@ func (f *Fetcher) fetchManifest(ctx context.Context) (*ArtifactManifest, error) 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.ManifestURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("llamacpp: manifest request: %w", err)
+		return nil, f.errorf("manifest request: %w", err)
 	}
 	resp, err := f.client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("llamacpp: fetch manifest: %w", err)
+		return nil, f.errorf("fetch manifest: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("llamacpp: fetch manifest: unexpected status %s", resp.Status)
+		return nil, f.errorf("fetch manifest: unexpected status %s", resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("llamacpp: read manifest: %w", err)
+		return nil, f.errorf("read manifest: %w", err)
 	}
 
 	if v != nil {
 		sig, present, err := f.fetchSignature(ctx, f.ManifestURL+".sig", true)
 		if err != nil {
-			return nil, fmt.Errorf("llamacpp: manifest signature: %w", err)
+			return nil, f.errorf("manifest signature: %w", err)
 		}
 		switch {
 		case present:
 			digest := sha256.Sum256(body)
 			if err := v.Verify(digest[:], sig); err != nil {
-				return nil, fmt.Errorf("llamacpp: manifest signature invalid: %w (refusing to run unverified runtime)", err)
+				return nil, f.errorf("manifest signature invalid: %w (refusing to run unverified runtime)", err)
 			}
 			f.log().Debug("runtime manifest signature verified", "url", f.ManifestURL)
 		case f.RequireSignature:
-			return nil, fmt.Errorf("llamacpp: manifest at %s has no signature (%s.sig missing); refusing (runtime.require_signature=true)", f.ManifestURL, f.ManifestURL)
+			return nil, f.errorf("manifest at %s has no signature (%s.sig missing); refusing (runtime.require_signature=true)", f.ManifestURL, f.ManifestURL)
 		default:
 			f.log().Debug("runtime manifest is unsigned; trusting its artifact sha256 pins only", "url", f.ManifestURL)
 		}
@@ -350,10 +371,10 @@ func (f *Fetcher) fetchManifest(ctx context.Context) (*ArtifactManifest, error) 
 
 	var m ArtifactManifest
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&m); err != nil {
-		return nil, fmt.Errorf("llamacpp: decode manifest: %w", err)
+		return nil, f.errorf("decode manifest: %w", err)
 	}
 	if m.RuntimeBuildID == "" || len(m.Artifacts) == 0 {
-		return nil, fmt.Errorf("llamacpp: manifest at %s has no runtime_build_id/artifacts (wrong URL or format?)", f.ManifestURL)
+		return nil, f.errorf("manifest at %s has no runtime_build_id/artifacts (wrong URL or format?)", f.ManifestURL)
 	}
 	return &m, nil
 }
@@ -418,10 +439,10 @@ func (f *Fetcher) verifyArtifactSignature(ctx context.Context, a Artifact, diges
 	}
 	sig, _, err := f.fetchSignature(ctx, a.CosignSignatureURL, false)
 	if err != nil {
-		return "", fmt.Errorf("llamacpp: artifact signature invalid: %w (refusing to run unverified runtime)", err)
+		return "", f.errorf("artifact signature invalid: %w (refusing to run unverified runtime)", err)
 	}
 	if err := v.Verify(digest, sig); err != nil {
-		return "", fmt.Errorf("llamacpp: artifact signature invalid: %w (refusing to run unverified runtime)", err)
+		return "", f.errorf("artifact signature invalid: %w (refusing to run unverified runtime)", err)
 	}
 	f.log().Info("runtime signature verified", "runtime_build_id", buildID, "accel", a.Accel)
 	return trustCosign, nil
@@ -481,7 +502,7 @@ func pickReason(goos, goarch string, accels []string, chosen string) string {
 // hostile archive paths cannot escape dir.
 func (f *Fetcher) fetchAndUnpack(ctx context.Context, a Artifact, dir, buildID string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("llamacpp: mkdir: %w", err)
+		return f.errorf("mkdir: %w", err)
 	}
 	// A previous extract's trust stamp must not outlive it: drop it before
 	// anything in dir changes so an interrupted re-fetch counts as
@@ -490,15 +511,15 @@ func (f *Fetcher) fetchAndUnpack(ctx context.Context, a Artifact, dir, buildID s
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
 	if err != nil {
-		return fmt.Errorf("llamacpp: artifact request: %w", err)
+		return f.errorf("artifact request: %w", err)
 	}
 	resp, err := f.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("llamacpp: download artifact: %w", err)
+		return f.errorf("download artifact: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("llamacpp: download artifact: unexpected status %s", resp.Status)
+		return f.errorf("download artifact: unexpected status %s", resp.Status)
 	}
 
 	// Stage the whole tarball first: nothing is unpacked before the hash
@@ -506,23 +527,23 @@ func (f *Fetcher) fetchAndUnpack(ctx context.Context, a Artifact, dir, buildID s
 	tarball := filepath.Join(dir, ".download.tar.gz")
 	out, err := os.OpenFile(tarball, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
-		return fmt.Errorf("llamacpp: create temp: %w", err)
+		return f.errorf("create temp: %w", err)
 	}
 	h := sha256.New()
 	_, cpErr := io.Copy(io.MultiWriter(out, h), resp.Body)
 	closeErr := out.Close()
 	if cpErr != nil {
 		_ = os.Remove(tarball)
-		return fmt.Errorf("llamacpp: write artifact: %w", cpErr)
+		return f.errorf("write artifact: %w", cpErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("llamacpp: close artifact: %w", closeErr)
+		return f.errorf("close artifact: %w", closeErr)
 	}
 	digest := h.Sum(nil)
 	got := hex.EncodeToString(digest)
 	if got != a.SHA256 {
 		_ = os.Remove(tarball)
-		return fmt.Errorf("llamacpp: artifact sha256 mismatch: got %s want %s (refusing to run unverified runtime)", got, a.SHA256)
+		return f.errorf("artifact sha256 mismatch: got %s want %s (refusing to run unverified runtime)", got, a.SHA256)
 	}
 	// The signature covers the tarball digest, so it is checked here —
 	// after the hash matched the manifest and before a single byte is
@@ -532,7 +553,7 @@ func (f *Fetcher) fetchAndUnpack(ctx context.Context, a Artifact, dir, buildID s
 		_ = os.Remove(tarball)
 		return err
 	}
-	if err := extractRuntime(tarball, dir); err != nil {
+	if err := f.extract(tarball, dir); err != nil {
 		_ = os.Remove(tarball)
 		return err
 	}
@@ -540,29 +561,37 @@ func (f *Fetcher) fetchAndUnpack(ctx context.Context, a Artifact, dir, buildID s
 	// Stamps last: the sha256 stamp's presence means "verified tarball,
 	// complete extract"; the trust stamp records under which policy.
 	if err := os.WriteFile(filepath.Join(dir, stampVerified), []byte(trust+"\n"), 0o644); err != nil {
-		return fmt.Errorf("llamacpp: write trust stamp: %w", err)
+		return f.errorf("write trust stamp: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, stampSHA256), []byte(a.SHA256+"\n"), 0o644); err != nil {
-		return fmt.Errorf("llamacpp: write verify stamp: %w", err)
+		return f.errorf("write verify stamp: %w", err)
 	}
 	return nil
 }
 
-// extractRuntime unpacks the known members of a runtimes tarball into dir.
+// extractRuntime unpacks the known members of a llama.cpp runtimes
+// tarball into dir.
 func extractRuntime(tarball, dir string) error {
-	f, err := os.Open(tarball)
+	return (&Fetcher{}).extract(tarball, dir)
+}
+
+// extract unpacks the known members of the family's tarball into dir:
+// the binary, its licence and build info, and the libraries it cannot
+// run without.
+func (f *Fetcher) extract(tarball, dir string) error {
+	file, err := os.Open(tarball)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	defer file.Close()
+	gz, err := gzip.NewReader(file)
 	if err != nil {
-		return fmt.Errorf("llamacpp: artifact is not gzip: %w", err)
+		return f.errorf("artifact is not gzip: %w", err)
 	}
 	defer gz.Close()
 
 	found := false
-	dlls := 0
+	libs := 0
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
@@ -570,7 +599,7 @@ func extractRuntime(tarball, dir string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("llamacpp: read tar: %w", err)
+			return f.errorf("read tar: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -579,11 +608,11 @@ func extractRuntime(tarball, dir string) error {
 		var mode os.FileMode
 		base := filepath.Base(hdr.Name)
 		switch {
-		case base == binaryName():
-			dest, mode, found = filepath.Join(dir, binaryName()), 0o755, true
-		case base == "LICENSE.llama.cpp" || base == "BUILDINFO":
+		case base == f.binaryName():
+			dest, mode, found = filepath.Join(dir, f.binaryName()), 0o755, true
+		case f.isNotice(base):
 			dest, mode = filepath.Join(dir, base), 0o644
-		case isWindowsDLL(base):
+		case isWindowsDLL(base) || f.isSidecar(base):
 			// NVIDIA ships no static cuBLAS for Windows, so the CUDA
 			// tarball must carry cublas64_12.dll and cublasLt64_12.dll
 			// beside the exe; dropping them leaves a binary that cannot
@@ -591,8 +620,10 @@ func extractRuntime(tarball, dir string) error {
 			// next to the exe is loaded by that exe, so it is exactly as
 			// trusted as the exe — and it is covered by the same tarball
 			// sha256 and signature, which is what makes this acceptable.
-			if dlls++; dlls > maxRuntimeDLLs {
-				return fmt.Errorf("llamacpp: tarball carries more than %d DLLs", maxRuntimeDLLs)
+			// The same holds for the libraries another family names as
+			// sidecars.
+			if libs++; libs > maxRuntimeDLLs {
+				return f.errorf("tarball carries more than %d DLLs", maxRuntimeDLLs)
 			}
 			dest, mode = filepath.Join(dir, base), 0o644
 		default:
@@ -600,15 +631,15 @@ func extractRuntime(tarball, dir string) error {
 		}
 		w, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 		if err != nil {
-			return fmt.Errorf("llamacpp: extract %s: %w", filepath.Base(hdr.Name), err)
+			return f.errorf("extract %s: %w", filepath.Base(hdr.Name), err)
 		}
 		_, cpErr := io.Copy(w, tr) //nolint:gosec // size bounded by verified tarball
 		if closeErr := w.Close(); cpErr != nil || closeErr != nil {
-			return fmt.Errorf("llamacpp: extract %s: copy=%v close=%v", filepath.Base(hdr.Name), cpErr, closeErr)
+			return f.errorf("extract %s: copy=%v close=%v", filepath.Base(hdr.Name), cpErr, closeErr)
 		}
 	}
 	if !found {
-		return fmt.Errorf("llamacpp: tarball contains no %s", binaryName())
+		return f.errorf("tarball contains no %s", f.binaryName())
 	}
 	return nil
 }
@@ -628,9 +659,87 @@ func isWindowsDLL(base string) bool {
 	return strings.EqualFold(filepath.Ext(base), ".dll")
 }
 
-func binaryName() string {
+func binaryName() string { return exeName("llama-server") }
+
+// exeName is a server binary's file name on this platform.
+func exeName(base string) string {
 	if runtime.GOOS == "windows" {
-		return "llama-server.exe"
+		return base + ".exe"
 	}
-	return "llama-server"
+	return base
+}
+
+// llama reports whether this Fetcher serves llama.cpp, the family every
+// Fetcher served before there were others.
+func (f *Fetcher) llama() bool { return f.Family == "" || f.Family == "llamacpp" }
+
+// tag opens the Fetcher's errors: the family it failed for.
+func (f *Fetcher) tag() string {
+	if f.llama() {
+		return "llamacpp"
+	}
+	return f.Family
+}
+
+func (f *Fetcher) errorf(format string, a ...any) error {
+	return fmt.Errorf(f.tag()+": "+format, a...)
+}
+
+// retag renames a llama.cpp-worded error from code shared by every
+// family, keeping what it matches (ErrNoBuild).
+func (f *Fetcher) retag(err error) error {
+	var nb *noBuildError
+	if f.llama() || !errors.As(err, &nb) {
+		return err
+	}
+	return &noBuildError{msg: f.Family + strings.TrimPrefix(nb.msg, "llamacpp")}
+}
+
+// binaryName is the family's server executable on this platform.
+func (f *Fetcher) binaryName() string {
+	if f.Binary == "" {
+		return binaryName()
+	}
+	return exeName(f.Binary)
+}
+
+// binaryPathKey is the config key that names a local binary.
+func (f *Fetcher) binaryPathKey() string {
+	if f.llama() {
+		return "llama_server_path"
+	}
+	return "runtime.families." + f.Family + ".binary_path"
+}
+
+// buildDir is where a build is unpacked: CacheDir/<build id> for
+// llama.cpp, as it always was, and CacheDir/<family>/<build id> for any
+// other family.
+func (f *Fetcher) buildDir(buildID string) string {
+	if f.llama() {
+		return filepath.Join(f.CacheDir, buildID)
+	}
+	return filepath.Join(f.CacheDir, f.Family, buildID)
+}
+
+// isNotice reports whether a tar member is a licence or build-info file
+// to keep beside the binary. llama.cpp's tarball has exactly two; another
+// family's licence files are whatever its upstream calls them.
+func (f *Fetcher) isNotice(base string) bool {
+	if base == "BUILDINFO" {
+		return true
+	}
+	if f.llama() {
+		return base == "LICENSE.llama.cpp"
+	}
+	return strings.HasPrefix(base, "LICENSE") || strings.HasPrefix(base, "NOTICE")
+}
+
+// isSidecar reports whether a tar member is one of the family's sidecars.
+func (f *Fetcher) isSidecar(base string) bool {
+	for _, pattern := range f.Sidecars {
+		if ok, _ := path.Match(pattern, base); ok {
+			return true
+		}
+	}
+	return false
 }
