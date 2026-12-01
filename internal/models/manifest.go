@@ -11,11 +11,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
 	"gopkg.in/yaml.v3"
+
+	rt "github.com/teraflock/flockd/internal/runtime"
 )
 
 // Catalog is the manifest format of the teraflock/models repo
@@ -57,6 +60,218 @@ type CatalogModel struct {
 	// llama-server takes via --mmproj; verified and stored like a part,
 	// not counted in SizeBytes.
 	Mmproj *CatalogPart `yaml:"mmproj" json:"mmproj,omitempty"`
+
+	// Kind is what the model is served for: "chat" (the default),
+	// "embedding", "decision", "speech" or "image" (proto design note
+	// 2026-11-30-media-output). Empty in catalogs that predate the field:
+	// the Embeddings / Decision booleans then say (ServedKind).
+	Kind string `yaml:"kind" json:"kind,omitempty"`
+	// Runtime is the runtime family that serves the model; "" is llamacpp.
+	Runtime string `yaml:"runtime" json:"runtime,omitempty"`
+	// Speech and Image say what a media model offers: what a request may
+	// ask of it, and what the local API validates against. Required for
+	// the kind of the same name, absent otherwise.
+	Speech *CatalogSpeech `yaml:"speech" json:"speech,omitempty"`
+	Image  *CatalogImage  `yaml:"image" json:"image,omitempty"`
+	// Files are the further files the model needs, by role (the voices of
+	// a speech model; the VAE and text encoders of an image model).
+	// Verified and stored like the main artifact, beside it under their
+	// upstream names; not counted in SizeBytes, as Mmproj is not.
+	Files []CatalogFile `yaml:"files" json:"files,omitempty"`
+}
+
+// CatalogSpeech is the `speech` block of a speech model.
+type CatalogSpeech struct {
+	Voices     []string `yaml:"voices" json:"voices"`
+	Formats    []string `yaml:"formats" json:"formats"` // what the runtime encodes for this model
+	SampleRate int      `yaml:"sample_rate" json:"sample_rate"`
+}
+
+// CatalogImage is the `image` block of an image model. Steps and Guidance
+// are fixed per model: the price assumes them, so a request cannot set
+// them.
+type CatalogImage struct {
+	Sizes       []string `yaml:"sizes" json:"sizes"` // "<width>x<height>"
+	DefaultSize string   `yaml:"default_size" json:"default_size"`
+	Steps       int      `yaml:"steps" json:"steps"`
+	Guidance    float64  `yaml:"guidance" json:"guidance"`
+	Formats     []string `yaml:"formats" json:"formats"`
+}
+
+// CatalogFile is one further pinned file of a model, with the role the
+// runtime uses it for. Same names as the proto ArtifactFile.
+type CatalogFile struct {
+	Role      string `yaml:"role" json:"role"`
+	URL       string `yaml:"url" json:"url"`
+	SHA256    string `yaml:"sha256" json:"sha256"`
+	SizeBytes uint64 `yaml:"size_bytes" json:"size_bytes"`
+}
+
+// The kinds a catalog entry can have (CatalogModel.Kind).
+const (
+	KindChat      = "chat"
+	KindEmbedding = "embedding"
+	KindDecision  = "decision"
+	KindSpeech    = "speech"
+	KindImage     = "image"
+)
+
+// DefaultRuntime is the runtime family of an entry that names none.
+const DefaultRuntime = "llamacpp"
+
+// ServedKind is what the model is served for: Kind when the catalog
+// states it, else what the Embeddings / Decision booleans say. A kind
+// this daemon does not know is returned as written (Usable refuses it).
+func (m CatalogModel) ServedKind() string {
+	if k := strings.ToLower(strings.TrimSpace(m.Kind)); k != "" {
+		return k
+	}
+	switch {
+	case m.Decision:
+		return KindDecision
+	case m.Embeddings:
+		return KindEmbedding
+	default:
+		return KindChat
+	}
+}
+
+// Media reports whether the entry is a speech or image model.
+func (m CatalogModel) Media() bool {
+	k := m.ServedKind()
+	return k == KindSpeech || k == KindImage
+}
+
+// RuntimeFamily is the runtime family that serves the model.
+func (m CatalogModel) RuntimeFamily() string {
+	if m.Runtime == "" {
+		return DefaultRuntime
+	}
+	return m.Runtime
+}
+
+// ErrUnusableEntry marks a catalog entry this daemon cannot serve as
+// written: a kind it does not know (a catalog newer than the daemon), or
+// a media model whose description is incomplete. The entry stays in the
+// catalog, so one bad or too-new entry never costs a node the rest; it
+// is refused when something tries to place or load it.
+var ErrUnusableEntry = errors.New("models: catalog entry cannot be served by this daemon")
+
+// Usable reports whether the daemon can serve the entry as the catalog
+// describes it; the error wraps ErrUnusableEntry and says what is wrong.
+func (m CatalogModel) Usable() error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("%w: %s: %s", ErrUnusableEntry, m.ID, fmt.Sprintf(format, a...))
+	}
+	kind := m.ServedKind()
+	switch kind {
+	case KindChat:
+		if m.Embeddings || m.Decision {
+			return bad("kind is chat but the entry is flagged embeddings or decision")
+		}
+	case KindEmbedding:
+		if !m.Embeddings || m.Decision {
+			return bad("kind is embedding but the embeddings / decision flags disagree")
+		}
+	case KindDecision:
+		if !m.Decision || m.Embeddings {
+			return bad("kind is decision but the embeddings / decision flags disagree")
+		}
+	case KindSpeech, KindImage:
+		if m.Embeddings || m.Decision {
+			return bad("a %s model sets neither embeddings nor decision", kind)
+		}
+	default:
+		return bad("model kind %q is not known to this daemon (a newer catalog?)", m.Kind)
+	}
+	if (m.Speech != nil) != (kind == KindSpeech) {
+		return bad("the speech block goes with kind speech, and only with it")
+	}
+	if (m.Image != nil) != (kind == KindImage) {
+		return bad("the image block goes with kind image, and only with it")
+	}
+	if s := m.Speech; s != nil {
+		if len(s.Voices) == 0 || len(s.Formats) == 0 || s.SampleRate <= 0 {
+			return bad("speech needs voices, formats and a sample_rate")
+		}
+		for _, f := range s.Formats {
+			if !slices.Contains(SpeechFormats, f) {
+				return bad("speech format %q is not one of %s", f, strings.Join(SpeechFormats, ", "))
+			}
+		}
+	}
+	if im := m.Image; im != nil {
+		if len(im.Sizes) == 0 || len(im.Formats) == 0 || im.Steps <= 0 {
+			return bad("image needs sizes, formats and steps")
+		}
+		for _, size := range im.Sizes {
+			if _, _, ok := rt.ParseSize(size); !ok {
+				return bad("image size %q is not <width>x<height>", size)
+			}
+		}
+		if !slices.Contains(im.Sizes, im.DefaultSize) {
+			return bad("image default_size %q is not one of its sizes", im.DefaultSize)
+		}
+		for _, f := range im.Formats {
+			if !slices.Contains(ImageFormats, f) {
+				return bad("image format %q is not one of %s", f, strings.Join(ImageFormats, ", "))
+			}
+		}
+	}
+	roles := map[string]bool{}
+	for _, f := range m.Files {
+		if f.Role == "" || f.URL == "" || f.SHA256 == "" {
+			return bad("every file needs a role, a url and a sha256")
+		}
+		if roles[f.Role] {
+			return bad("two files with role %q", f.Role)
+		}
+		roles[f.Role] = true
+	}
+	return nil
+}
+
+// SpeechFormats and ImageFormats are the formats the public API knows.
+var (
+	SpeechFormats = []string{"wav", "pcm", "mp3", "opus", "flac"}
+	ImageFormats  = []string{"png", "jpeg"}
+)
+
+// SpeechModel is the entry's speech description for the runtime; nil for
+// any other kind.
+func (m CatalogModel) SpeechModel() *rt.SpeechModel {
+	if m.Speech == nil || m.ServedKind() != KindSpeech {
+		return nil
+	}
+	return &rt.SpeechModel{Voices: slices.Clone(m.Speech.Voices), Formats: slices.Clone(m.Speech.Formats), SampleRate: m.Speech.SampleRate}
+}
+
+// ImageModel is the entry's image description for the runtime; nil for
+// any other kind.
+func (m CatalogModel) ImageModel() *rt.ImageModel {
+	if m.Image == nil || m.ServedKind() != KindImage {
+		return nil
+	}
+	return &rt.ImageModel{Sizes: slices.Clone(m.Image.Sizes), DefaultSize: m.Image.DefaultSize,
+		Steps: m.Image.Steps, Guidance: m.Image.Guidance, Formats: slices.Clone(m.Image.Formats)}
+}
+
+// protoKind is the wire spelling of the entry's kind; UNSPECIFIED for one
+// this daemon does not know.
+func (m CatalogModel) protoKind() typesv1.ModelKind {
+	switch m.ServedKind() {
+	case KindChat:
+		return typesv1.ModelKind_MODEL_KIND_CHAT
+	case KindEmbedding:
+		return typesv1.ModelKind_MODEL_KIND_EMBEDDING
+	case KindDecision:
+		return typesv1.ModelKind_MODEL_KIND_DECISION
+	case KindSpeech:
+		return typesv1.ModelKind_MODEL_KIND_SPEECH
+	case KindImage:
+		return typesv1.ModelKind_MODEL_KIND_IMAGE
+	}
+	return typesv1.ModelKind_MODEL_KIND_UNSPECIFIED
 }
 
 // CatalogPart is one pinned file of a multi-file artifact: a GGUF shard or
@@ -89,6 +304,11 @@ func (m CatalogModel) Spec() *typesv1.ModelSpec {
 		ContextLength: m.ContextLength,
 		Embeddings:    m.Embeddings,
 		Decision:      m.Decision,
+		Kind:          m.protoKind(),
+		Runtime:       m.Runtime,
+	}
+	for _, f := range m.Files {
+		spec.Files = append(spec.Files, &typesv1.ArtifactFile{Role: f.Role, Url: f.URL, Sha256: f.SHA256, SizeBytes: f.SizeBytes})
 	}
 	for _, p := range m.Parts {
 		spec.Parts = append(spec.Parts, p.proto())

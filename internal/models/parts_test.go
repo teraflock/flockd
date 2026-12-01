@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -111,7 +112,7 @@ func TestMultiPartDownloadLaysOutSiblingsAndVerifies(t *testing.T) {
 		t.Fatal("multi-part entry not reloaded from models.json")
 	}
 	a2, err := m2.EnsureArtifact(context.Background(), spec, OriginMesh)
-	if err != nil || a2 != a {
+	if err != nil || !reflect.DeepEqual(a2, a) {
 		t.Fatalf("cache hit: %+v %v", a2, err)
 	}
 	if m2.Origin("big") != OriginOperator {

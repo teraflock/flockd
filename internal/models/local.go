@@ -186,6 +186,18 @@ func (m *Manager) ensureLocalSet(spec *typesv1.ModelSpec) (Artifact, error) {
 		a.MmprojPath = path
 		a.SizeBytes += size
 	}
+	for _, f := range spec.GetFiles() {
+		path, err := local(f.GetRole()+" file", f.GetUrl())
+		if err != nil {
+			return Artifact{}, err
+		}
+		size, err := m.ensureLocalFile(path, id, f.GetSha256())
+		if err != nil {
+			return Artifact{}, err
+		}
+		a.Files = append(a.Files, ArtifactFile{Role: f.GetRole(), Path: path})
+		a.SizeBytes += size
+	}
 	return a, nil
 }
 

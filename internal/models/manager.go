@@ -176,6 +176,10 @@ type cacheEntry struct {
 	// hash, and each file carries its own. Absent for a plain <id>.gguf.
 	Parts  []partEntry `json:"parts,omitempty"`
 	Mmproj *partEntry  `json:"mmproj,omitempty"`
+	// Files are the model's further files by role (ModelSpec.files), in
+	// the same directory. A speech or image model always uses this
+	// layout, with its one main file in Parts.
+	Files []partEntry `json:"files,omitempty"`
 }
 
 // Origins for cache entries.
@@ -296,6 +300,15 @@ type Artifact struct {
 	MmprojPath string
 	// SizeBytes is what the whole set occupies on disk (0 = unknown).
 	SizeBytes int64
+	// Files are the model's further files by role, for the runtime
+	// adapter of its family.
+	Files []ArtifactFile
+}
+
+// ArtifactFile is one file of a model by role, where it is on disk.
+type ArtifactFile struct {
+	Role string
+	Path string
 }
 
 func (m *Manager) saveLocked() {

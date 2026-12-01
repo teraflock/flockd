@@ -42,6 +42,9 @@ type artifactFile struct {
 	SHA256    string
 	SizeBytes int64
 	Mmproj    bool
+	// Role is set for a file from ModelSpec.files: what the runtime uses
+	// it for ("voices", "vae", "text_encoder", ...).
+	Role string
 }
 
 // artifactSet is what a ModelSpec resolves to on disk.
@@ -53,6 +56,11 @@ type artifactFile struct {
 // from the "-NNNNN-of-NNNNN" pattern of the file it is given, so the
 // names must be preserved, and a subdirectory keeps Reconcile's flat
 // *.gguf scan unambiguous.
+//
+// A speech or image model lives in <Dir>/<id>/ too, whatever its number
+// of files: its main artifact is not a GGUF (.onnx, .safetensors, .bin),
+// its runtime may go by the file's name, and its further files by role
+// (ModelSpec.files) sit beside it.
 type artifactSet struct {
 	ID    string
 	Dir   string
@@ -77,10 +85,13 @@ func (a artifactSet) entry(sha, origin string) *cacheEntry {
 		return e
 	}
 	for _, f := range a.Files {
-		p := partEntry{Name: f.Name, SHA256: f.SHA256, SizeBytes: f.SizeBytes}
-		if f.Mmproj {
+		p := partEntry{Name: f.Name, SHA256: f.SHA256, SizeBytes: f.SizeBytes, Role: f.Role}
+		switch {
+		case f.Mmproj:
 			e.Mmproj = &p
-		} else {
+		case f.Role != "":
+			e.Files = append(e.Files, p)
+		default:
 			e.Parts = append(e.Parts, p)
 		}
 	}
@@ -92,8 +103,9 @@ func (a artifactSet) entry(sha, origin string) *cacheEntry {
 // (ErrNoArtifact): Reconcile only needs the layout.
 func (m *Manager) artifactSet(spec *typesv1.ModelSpec) (artifactSet, error) {
 	id := spec.GetId()
-	parts, mmproj := spec.GetParts(), spec.GetMmproj()
-	if len(parts) == 0 && mmproj == nil {
+	parts, mmproj, files := spec.GetParts(), spec.GetMmproj(), spec.GetFiles()
+	media := mediaKind(spec)
+	if len(parts) == 0 && mmproj == nil && len(files) == 0 && !media {
 		return artifactSet{ID: id, Dir: m.Dir, Files: []artifactFile{{
 			Name: id + ".gguf", URL: spec.GetArtifactUrl(), SHA256: spec.GetSha256(), SizeBytes: int64(spec.GetSizeBytes()),
 		}}}, nil
@@ -102,9 +114,13 @@ func (m *Manager) artifactSet(spec *typesv1.ModelSpec) (artifactSet, error) {
 	set := artifactSet{ID: id, Dir: filepath.Join(m.Dir, id), Multi: true}
 	if len(parts) == 0 {
 		// One GGUF plus its projector: the main file keeps its upstream
-		// name too, falling back to <id>.gguf when the URL has none.
+		// name too, falling back to <id>.gguf when the URL has none. A
+		// media model's main file is not a GGUF and has no such fallback.
 		name, err := urlBasename(spec.GetArtifactUrl())
 		if err != nil {
+			if media {
+				return artifactSet{}, fmt.Errorf("models: %s: %w", id, err)
+			}
 			name = id + ".gguf"
 		}
 		set.Files = append(set.Files, artifactFile{
@@ -137,6 +153,18 @@ func (m *Manager) artifactSet(spec *typesv1.ModelSpec) (artifactSet, error) {
 			Name: name, URL: mmproj.GetUrl(), SHA256: mmproj.GetSha256(), SizeBytes: int64(mmproj.GetSizeBytes()), Mmproj: true,
 		})
 	}
+	for _, f := range files {
+		if f.GetRole() == "" {
+			return artifactSet{}, fmt.Errorf("models: %s: a file without a role", id)
+		}
+		name, err := urlBasename(f.GetUrl())
+		if err != nil {
+			return artifactSet{}, fmt.Errorf("models: %s: %s file: %w", id, f.GetRole(), err)
+		}
+		set.Files = append(set.Files, artifactFile{
+			Name: name, URL: f.GetUrl(), SHA256: f.GetSha256(), SizeBytes: int64(f.GetSizeBytes()), Role: f.GetRole(),
+		})
+	}
 	seen := map[string]bool{}
 	for _, f := range set.Files {
 		if seen[f.Name] {
@@ -145,6 +173,12 @@ func (m *Manager) artifactSet(spec *typesv1.ModelSpec) (artifactSet, error) {
 		seen[f.Name] = true
 	}
 	return set, nil
+}
+
+// mediaKind reports whether a spec is a speech or image model.
+func mediaKind(spec *typesv1.ModelSpec) bool {
+	k := spec.GetKind()
+	return k == typesv1.ModelKind_MODEL_KIND_SPEECH || k == typesv1.ModelKind_MODEL_KIND_IMAGE
 }
 
 // urlBasename is the upstream file name of an artifact URL: the last path
@@ -179,20 +213,26 @@ type partEntry struct {
 	SHA256    string `json:"sha256"`
 	SizeBytes int64  `json:"size_bytes"`
 	State     string `json:"state,omitempty"`
+	// Role is set for a file by role (cacheEntry.Files).
+	Role string `json:"role,omitempty"`
 }
 
 // multi reports whether the entry uses the <Dir>/<id>/ layout.
-func (e *cacheEntry) multi() bool { return len(e.Parts) > 0 || e.Mmproj != nil }
+func (e *cacheEntry) multi() bool { return len(e.Parts) > 0 || e.Mmproj != nil || len(e.Files) > 0 }
 
-// files lists the entry's files in download order: the shards, then the
-// mmproj sidecar. A single-file entry yields nil; see Manager.entryFiles.
+// files lists the entry's files in download order: the shards (or the one
+// main file), then the mmproj sidecar, then the files by role. A
+// single-file entry yields nil; see Manager.entryFiles.
 func (e *cacheEntry) files() []*partEntry {
-	out := make([]*partEntry, 0, len(e.Parts)+1)
+	out := make([]*partEntry, 0, len(e.Parts)+1+len(e.Files))
 	for i := range e.Parts {
 		out = append(out, &e.Parts[i])
 	}
 	if e.Mmproj != nil {
 		out = append(out, e.Mmproj)
+	}
+	for i := range e.Files {
+		out = append(out, &e.Files[i])
 	}
 	return out
 }
@@ -214,6 +254,7 @@ type fileRef struct {
 	Path   string
 	SHA256 string
 	Mmproj bool
+	Role   string
 }
 
 // entryFiles lists every file that belongs to an entry, resolving the
@@ -227,7 +268,7 @@ func (m *Manager) entryFiles(e *cacheEntry) []fileRef {
 	files := e.files()
 	out := make([]fileRef, 0, len(files))
 	for _, f := range files {
-		out = append(out, fileRef{Path: filepath.Join(dir, f.Name), SHA256: f.SHA256, Mmproj: f == e.Mmproj})
+		out = append(out, fileRef{Path: filepath.Join(dir, f.Name), SHA256: f.SHA256, Mmproj: f == e.Mmproj, Role: f.Role})
 	}
 	return out
 }
@@ -239,6 +280,8 @@ func (m *Manager) artifact(e *cacheEntry) Artifact {
 		switch {
 		case f.Mmproj:
 			a.MmprojPath = f.Path
+		case f.Role != "":
+			a.Files = append(a.Files, ArtifactFile{Role: f.Role, Path: f.Path})
 		case a.Path == "":
 			a.Path = f.Path // the file, or part 1: llama-server finds the rest
 		}
