@@ -1,6 +1,6 @@
 //go:build windows
 
-package llamacpp
+package supervise
 
 import (
 	"bufio"
@@ -65,10 +65,10 @@ func TestJobObjectKillsChildOnClose(t *testing.T) {
 	s, url := newTestSupervisor(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.start(ctx); err != nil {
+	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	pid := s.pid()
+	pid := s.PID()
 	if s.guard == nil || s.guard.job == 0 {
 		t.Fatal("supervisor has no job object after start")
 	}
@@ -101,7 +101,7 @@ func TestJobObjectKillsChildOnClose(t *testing.T) {
 // hard-killed with TerminateProcess — no stop path runs — and the child
 // it spawned under the job must die with it.
 func TestJobObjectKillsChildWhenParentDies(t *testing.T) {
-	port, err := ephemeralPort()
+	port, err := EphemeralPort()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestTerminateConsoleBreak(t *testing.T) {
 	s, url := newTestSupervisor(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.start(ctx); err != nil {
+	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()

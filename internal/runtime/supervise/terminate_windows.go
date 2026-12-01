@@ -1,6 +1,6 @@
 //go:build windows
 
-package llamacpp
+package supervise
 
 import (
 	"os/exec"

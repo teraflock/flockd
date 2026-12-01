@@ -1,4 +1,4 @@
-package llamacpp
+package supervise
 
 import (
 	"context"
@@ -44,9 +44,9 @@ func runFakeLlamaChild(port string) {
 }
 
 // newTestSupervisor re-execs the test binary as the supervised child.
-func newTestSupervisor(t *testing.T) (*supervisor, string) {
+func newTestSupervisor(t *testing.T) (*Supervisor, string) {
 	t.Helper()
-	port, err := ephemeralPort()
+	port, err := EphemeralPort()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func newTestSupervisor(t *testing.T) (*supervisor, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newSupervisor(exe, nil, url, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	s := New(Options{Name: "llama-server", Prefix: "llamacpp", Bin: exe, URL: url, Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	s.backoffMin = 50 * time.Millisecond
 	// exec.Cmd env is inherited from the parent; set the trigger var here
 	// and clean it up after.
@@ -67,19 +67,19 @@ func TestSupervisorStartHealthStop(t *testing.T) {
 	s, _ := newTestSupervisor(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.start(ctx); err != nil {
+	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.checkHealth(ctx); err != nil {
+	if err := s.CheckHealth(ctx); err != nil {
 		t.Fatalf("health after start: %v", err)
 	}
-	s.stop(ctx)
+	s.Stop(ctx)
 	select {
 	case <-s.done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("supervisor loop did not exit after stop")
 	}
-	if err := s.checkHealth(context.Background()); err == nil {
+	if err := s.CheckHealth(context.Background()); err == nil {
 		t.Fatal("child still serving after stop")
 	}
 }
@@ -88,17 +88,17 @@ func TestSupervisorRestartsOnCrash(t *testing.T) {
 	s, url := newTestSupervisor(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := s.start(ctx); err != nil {
+	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer s.stop(context.Background())
+	defer s.Stop(context.Background())
 
 	// Ask the child to crash itself.
 	_, _ = http.Get(url + "/die")
 
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		if s.restarts.Load() >= 1 && s.checkHealth(ctx) == nil {
+		if s.restarts.Load() >= 1 && s.CheckHealth(ctx) == nil {
 			return // restarted and healthy again
 		}
 		if time.Now().After(deadline) {

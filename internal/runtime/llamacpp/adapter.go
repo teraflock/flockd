@@ -22,6 +22,7 @@ import (
 	"github.com/teraflock/flockd/internal/decision"
 	"github.com/teraflock/flockd/internal/memory"
 	rt "github.com/teraflock/flockd/internal/runtime"
+	"github.com/teraflock/flockd/internal/runtime/supervise"
 )
 
 // Adapter implements runtime.Runtime by supervising llama-server and
@@ -182,16 +183,19 @@ func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec
 	if err := checkBuildSupports(buildID, m); err != nil {
 		return nil, err
 	}
-	port, err := ephemeralPort()
+	port, err := supervise.EphemeralPort()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("llamacpp: %w", err)
 	}
 
 	args := a.serverArgs(m, res, port)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
-	sup := newSupervisor(bin, args, url, a.logger().With("model", m.ID, "runtime_build", buildID))
-	if err := sup.start(ctx); err != nil {
+	sup := supervise.New(supervise.Options{
+		Name: "llama-server", Prefix: "llamacpp", Bin: bin, Args: args, URL: url,
+		Log: a.logger().With("model", m.ID, "runtime_build", buildID),
+	})
+	if err := sup.Start(ctx); err != nil {
 		return nil, err
 	}
 	inst := &instance{
@@ -418,7 +422,7 @@ type instance struct {
 
 	spec    rt.ModelSpec
 	buildID string
-	sup     *supervisor
+	sup     *supervise.Supervisor
 	baseURL string
 	client  *http.Client
 	// vision: the instance was started with its projector and takes
@@ -897,7 +901,7 @@ type llamaHealthProps struct {
 }
 
 func (i *instance) Health(ctx context.Context) (rt.Stats, error) {
-	st := rt.Stats{ModelID: i.spec.ID, Restarts: int(i.sup.restarts.Load())}
+	st := rt.Stats{ModelID: i.spec.ID, Restarts: i.sup.Restarts()}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, i.baseURL+"/health", nil)
 	if err != nil {
 		return st, err
@@ -916,7 +920,7 @@ func (i *instance) Health(ctx context.Context) (rt.Stats, error) {
 	// Physical footprint of the child (not RSS: mmap'd weights shared with
 	// the page cache would be double counted). Feeds memory admission,
 	// /api/v1/status and the heartbeat's ram_used_mb.
-	if pid := i.sup.pid(); pid > 0 {
+	if pid := i.sup.PID(); pid > 0 {
 		if mb, err := memory.ProcessFootprintMB(pid); err == nil {
 			st.MemUsedMB = mb
 		}
@@ -925,7 +929,7 @@ func (i *instance) Health(ctx context.Context) (rt.Stats, error) {
 }
 
 func (i *instance) Shutdown(ctx context.Context) error {
-	i.sup.stop(ctx)
+	i.sup.Stop(ctx)
 	return nil
 }
 

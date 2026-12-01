@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	rt "github.com/teraflock/flockd/internal/runtime"
+	"github.com/teraflock/flockd/internal/runtime/supervise"
 )
 
 // fakeLlamaServer emulates the subset of llama-server's OpenAI-compatible
@@ -66,7 +67,7 @@ func testInstance(t *testing.T, url string) *instance {
 	t.Helper()
 	return &instance{
 		spec:    rt.ModelSpec{ID: "test-model"},
-		sup:     newSupervisor("/bin/false", nil, url, slog.Default()),
+		sup:     supervise.New(supervise.Options{Name: "llama-server", Prefix: "llamacpp", Bin: "/bin/false", URL: url}),
 		baseURL: url,
 		client:  &http.Client{},
 	}
