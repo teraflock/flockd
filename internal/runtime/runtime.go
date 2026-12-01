@@ -29,6 +29,19 @@ type ModelSpec struct {
 	// SizeBytes is what the artifact occupies on disk across all of its
 	// files; 0 = unknown (the runtime stats Path instead).
 	SizeBytes int64
+	// Runtime is the runtime family that serves the model; "" is llama.cpp
+	// (see RuntimeFamily).
+	Runtime string
+	// Speech and Image are set for a media model (served for
+	// /v1/audio/speech or /v1/images/generations and nothing else): what
+	// a request may ask of it. At most one is set; neither goes with
+	// Embeddings or Decision. Path is then the model's main file, which
+	// need not be a GGUF.
+	Speech *SpeechModel
+	Image  *ImageModel
+	// Files are the further files the model needs, by role (the voices
+	// of a speech model; the VAE and text encoders of an image model).
+	Files []ModelFile
 }
 
 // ResourceBudget is the operator-configured ceiling passed to Load, plus
@@ -66,6 +79,10 @@ const (
 	KindCompletion
 	KindEmbedding
 	KindDecision
+	// KindSpeech and KindImage are the media kinds: the result is a file,
+	// delivered as Chunk.Media pieces (media.go).
+	KindSpeech
+	KindImage
 )
 
 // DecisionType is the type of one decision question (and of its answer);
@@ -242,7 +259,11 @@ type CompletionRequest struct {
 	// Decision is the KindDecision payload. The result is a single final
 	// Chunk carrying Decision answers (in question order) and Usage.
 	Decision *DecisionInput
-	Params   GenerationParams
+	// Speech and Image are the KindSpeech and KindImage payloads, with
+	// every default already resolved by whoever built the request.
+	Speech *SpeechRequest
+	Image  *ImageRequest
+	Params GenerationParams
 	// Origin says who asked, for the live activity view only: "local"
 	// (the local API; also what "" means), "mesh" (a coordinator
 	// dispatch) or "challenge" (a fingerprint probe). The runtime
@@ -252,7 +273,8 @@ type CompletionRequest struct {
 
 // Chunk is one streamed unit. For KindEmbedding a single final chunk
 // carries Embeddings; for KindDecision a single final chunk carries
-// Decision. Usage is set on the final chunk.
+// Decision. For KindSpeech and KindImage chunks carry Media (pieces of the
+// file, or progress), then a final chunk. Usage is set on the final chunk.
 //
 // Every token the model produces is relayed as either Delta (the answer)
 // or Reasoning (chain-of-thought, for models whose runtime separates it),
@@ -279,12 +301,25 @@ type Chunk struct {
 	Running    *Usage
 	Embeddings [][]float32
 	Decision   []DecisionAnswer // KindDecision: one per question, in order
-	Err        string
+	// Media is the next piece of a media result, or progress towards one.
+	Media *MediaPiece
+	Err   string
+	// InvalidInput, with Err: the runtime refused the input itself. A
+	// media request reports it in the stream because the runtime only
+	// answers once it has done (or declined) the work, long after
+	// Complete returned.
+	InvalidInput bool
 }
 
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
+	// The units of the kinds that are not metered in tokens (proto design
+	// note 2026-11-30-media-output); zero for every other kind.
+	InputCharacters int   // KindSpeech: Unicode code points of the text
+	OutputAudioMS   int   // KindSpeech: milliseconds of audio, 0 = unknown
+	OutputImages    int   // KindImage: images produced
+	OutputPixels    int64 // KindImage: width x height, summed
 }
 
 // TokenStream yields Chunks until io.EOF. Close releases resources early

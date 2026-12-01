@@ -24,6 +24,10 @@ type MockRuntime struct {
 	// reasoning_content parsing does for reasoning models. They count
 	// toward max_tokens and completion_tokens like any other token.
 	ReasoningTokens int
+	// ImageDelay is how long the mock takes to "generate" an image: the
+	// work is split into the model's steps, with a progress piece after
+	// each. 0 = at once.
+	ImageDelay time.Duration
 }
 
 // NewMockRuntime returns a mock producing ~tps tokens/second.
@@ -41,6 +45,7 @@ func (m *MockRuntime) Load(_ context.Context, spec ModelSpec, res ResourceBudget
 		tps:       m.TokensPerSec,
 		maxConc:   res.MaxConcurrent,
 		reasoning: m.ReasoningTokens,
+		imgDelay:  m.ImageDelay,
 	}, nil
 }
 
@@ -49,6 +54,7 @@ type mockInstance struct {
 	tps       float64
 	maxConc   int
 	reasoning int
+	imgDelay  time.Duration
 
 	mu       sync.Mutex
 	shutdown bool
@@ -71,6 +77,9 @@ func (i *mockInstance) Complete(ctx context.Context, req CompletionRequest) (Tok
 	}
 	i.mu.Unlock()
 
+	if i.spec.Media() || req.Kind == KindSpeech || req.Kind == KindImage {
+		return i.media(ctx, req)
+	}
 	if req.Kind == KindDecision {
 		return i.decide(req)
 	}
