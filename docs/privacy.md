@@ -41,7 +41,10 @@ The daemon is Apache-2.0 open source specifically so you can verify all of
 the above instead of trusting this document.
 
 Uninstall is one command and leaves nothing behind:
-`tera uninstall --purge`.
+`curl -fsSL https://teraflock.ai/uninstall.sh | sh` removes the service,
+the `flockd` and `tera` programs, the desktop app and the data directory
+(models, node key, login token, config, logs). `tera uninstall --purge`
+removes the service and the data directory but leaves the programs.
 
 ## For API customers
 
