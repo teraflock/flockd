@@ -10,7 +10,7 @@
 #            notarize and staple (rcodesign, from the macOS pkg job —
 #            pkgbuild needs a Mac). Needs the macos leg's notary key too.
 #   windows  Authenticode on flockd.exe/tera.exe via Azure Trusted Signing
-#            (jsign, from the Linux release job)
+#            or Azure Key Vault (jsign, from the Linux release job)
 #   cosign   Sigstore bundle over checksums.txt (goreleaser `signs:`)
 #
 # SIGNING_REQUIRED — a repository/org *variable*, default unset:
@@ -60,7 +60,27 @@ APPLE_SECRETS=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_ID APP
 # notarized with the same App Store Connect key as the binaries.
 APPLE_INSTALLER_SECRETS=(APPLE_INSTALLER_CERTIFICATE APPLE_INSTALLER_CERTIFICATE_PASSWORD APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_API_KEY)
 AZURE_SECRETS=(AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET)
-AZURE_VARS=(AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE)
+# Where the Authenticode certificate lives (docs#37). Same three secrets
+# either way; AZURE_SIGNING_BACKEND picks which variables go with them:
+#   unset/trustedsigning  Azure Trusted Signing (now "Artifact Signing"):
+#                         short-lived certificates, no key to hold
+#   keyvault              an OV certificate from a public CA whose key was
+#                         generated in, and never leaves, a Key Vault HSM
+# Any other value fails the job: a typo must not ship an unsigned release.
+case "${AZURE_SIGNING_BACKEND:-trustedsigning}" in
+trustedsigning)
+  AZURE_VARS=(AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE)
+  AZURE_LABEL="Azure Trusted Signing"
+  ;;
+keyvault)
+  AZURE_VARS=(AZURE_KEYVAULT_NAME AZURE_KEYVAULT_CERT)
+  AZURE_LABEL="Azure Key Vault"
+  ;;
+*)
+  log "ERROR: unknown AZURE_SIGNING_BACKEND=${AZURE_SIGNING_BACKEND} (want trustedsigning|keyvault|unset)"
+  exit 1
+  ;;
+esac
 
 have_apple_secrets() { nonempty "${APPLE_SECRETS[@]}"; }
 have_apple_installer_secrets() { nonempty "${APPLE_INSTALLER_SECRETS[@]}"; }

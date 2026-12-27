@@ -446,6 +446,7 @@ moment they do — no config change in this repo:
 | macOS Developer ID + notarization of `flockd`/`tera` | `rcodesign` (Linux job) | `APPLE_CERTIFICATE` (base64 .p12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY` (base64 .p8) |
 | macOS installer `.pkg`: Developer ID **Installer** signature, notarized, stapled; the cask then installs it | `pkgbuild` + `rcodesign` (the `pkg` job, on a Mac) | the macOS leg above, plus `APPLE_INSTALLER_CERTIFICATE` (base64 .p12 of the *Installer* certificate — a different type from the Application one), `APPLE_INSTALLER_CERTIFICATE_PASSWORD` |
 | Windows Authenticode on `flockd.exe`/`tera.exe` | `jsign` + Azure Trusted Signing | secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`; variables `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` |
+| the same leg, fallback backend (`AZURE_SIGNING_BACKEND=keyvault`) | `jsign` + an OV certificate in Azure Key Vault | the same three secrets; variables `AZURE_SIGNING_BACKEND`, `AZURE_KEYVAULT_NAME`, `AZURE_KEYVAULT_CERT` (optional `AZURE_KEYVAULT_TSA_URL`) |
 | cosign bundle over `checksums.txt` | `cosign` | variable `COSIGN_MODE=keyless` or `COSIGN_MODE=kms` + `COSIGN_KMS_KEY` (+ `AWS_ROLE_TO_ASSUME`) |
 
 The `SIGNING_REQUIRED` variable turns "skip when missing" into "fail when
@@ -460,6 +461,49 @@ build the same way as before:
 goreleaser check
 goreleaser release --snapshot --skip=publish,sign
 ```
+
+### Windows signing fallback: an OV certificate in Key Vault
+
+Only needed if Azure will not validate the organization for Trusted Signing
+(teraflock/docs#37). The CA must accept a key generated in Azure Key Vault
+Premium; ask before buying. The key is created in the vault's HSM and cannot be
+exported.
+
+```sh
+VAULT=<globally-unique-name>
+az keyvault create -g <resource-group> -n $VAULT -l eastus --sku premium --enable-purge-protection true
+VAULT_ID=$(az keyvault show -n $VAULT --query id -o tsv)
+
+# you, to create the certificate; then CI, to sign with it
+az role assignment create --scope $VAULT_ID --role "Key Vault Certificates Officer" \
+  --assignee "$(az ad signed-in-user show --query id -o tsv)"
+for role in "Key Vault Crypto User" "Key Vault Certificate User"; do
+  az role assignment create --scope $VAULT_ID --role "$role" --assignee "$AZURE_CLIENT_ID"
+done
+
+cat > policy.json <<'JSON'
+{
+  "issuerParameters": { "name": "Unknown" },
+  "keyProperties": { "keyType": "RSA-HSM", "keySize": 3072, "exportable": false, "reuseKey": false },
+  "secretProperties": { "contentType": "application/x-pem-file" },
+  "x509CertificateProperties": {
+    "subject": "CN=<legal name>, O=<legal name>, L=<city>, S=<state>, C=US",
+    "keyUsage": ["digitalSignature"],
+    "ekus": ["1.3.6.1.5.5.7.3.3"],
+    "validityInMonths": 12
+  }
+}
+JSON
+az keyvault certificate create --vault-name $VAULT -n codesign --policy @policy.json
+# the CSR body for the CA, without its BEGIN/END CERTIFICATE REQUEST lines
+az keyvault certificate pending show --vault-name $VAULT -n codesign --query csr -o tsv
+# once the CA has issued it
+az keyvault certificate pending merge --vault-name $VAULT -n codesign --file issued.p7b
+```
+
+Then set `AZURE_KEYVAULT_NAME`, `AZURE_KEYVAULT_CERT=codesign` and, last,
+`AZURE_SIGNING_BACKEND=keyvault`. Renewals reuse the name, so only the
+create, CSR and merge steps repeat. To go back, delete `AZURE_SIGNING_BACKEND`.
 
 ## Roadmap
 

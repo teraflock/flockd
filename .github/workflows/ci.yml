@@ -171,6 +171,11 @@ jobs:
       AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
       AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
       AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+      # Fallback backend (docs#37); unset means Trusted Signing.
+      AZURE_SIGNING_BACKEND: ${{ vars.AZURE_SIGNING_BACKEND }}
+      AZURE_KEYVAULT_NAME: ${{ vars.AZURE_KEYVAULT_NAME }}
+      AZURE_KEYVAULT_CERT: ${{ vars.AZURE_KEYVAULT_CERT }}
+      AZURE_KEYVAULT_TSA_URL: ${{ vars.AZURE_KEYVAULT_TSA_URL }}
       # Org SECRETS from docs#35 (Apple) and docs#37 (Azure). Same names as
       # the desktop repo's release workflow; keep them identical.
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
