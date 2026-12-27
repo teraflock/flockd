@@ -42,7 +42,7 @@ fi
 if have_azure_secrets; then
   windows=true
 elif signing_required windows; then
-  log "ERROR: windows leg required but Azure settings missing: $(missing "${AZURE_SECRETS[@]}" "${AZURE_VARS[@]}")"
+  log "ERROR: windows leg required but $AZURE_LABEL settings missing: $(missing "${AZURE_SECRETS[@]}" "${AZURE_VARS[@]}")"
   fail=1
 fi
 
@@ -85,7 +85,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "|---|---|"
     echo "| macOS Developer ID + notarization | $(state $macos) |"
     echo "| macOS installer .pkg (Developer ID Installer, notarized, stapled) | $(state $pkg) |"
-    echo "| Windows Authenticode (Azure Trusted Signing) | $(state $windows) |"
+    echo "| Windows Authenticode ($AZURE_LABEL) | $(state $windows) |"
     echo "| cosign bundle over checksums.txt | $(state $cosign)${COSIGN_MODE:+ ($COSIGN_MODE)} |"
     echo
     echo "SIGNING_REQUIRED=\`${SIGNING_REQUIRED:-unset}\`"
