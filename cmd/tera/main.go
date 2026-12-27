@@ -889,11 +889,16 @@ func cmdVersion() *cobra.Command {
 	}
 }
 
+// uninstallScriptCmd removes everything Teraflock installs — binaries,
+// service, desktop app, data — however it got there (teraflock/website
+// web/static/uninstall.sh).
+const uninstallScriptCmd = "curl -fsSL https://teraflock.ai/uninstall.sh | sh"
+
 func cmdUninstall() *cobra.Command {
 	var purge bool
 	c := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Stop and remove the flockd service (one-command clean uninstall)",
+		Short: "Stop and remove the flockd service (for everything, run: " + uninstallScriptCmd + ")",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := svc.NewManager().Uninstall(cmd.Context()); err != nil {
 				return err
@@ -908,6 +913,12 @@ func cmdUninstall() *cobra.Command {
 			} else {
 				fmt.Println(styleDim.Render("  models, keys and config kept in " + dataDir() + " (use --purge to delete)"))
 			}
+			// The service is all this removes: the binaries (however they
+			// were installed) and the desktop app stay, and so does the
+			// machine's place on the operator's account.
+			fmt.Println(styleDim.Render("  flockd and tera are still installed; to remove everything Teraflock put on this machine:"))
+			fmt.Println(styleDim.Render("    " + uninstallScriptCmd))
+			fmt.Println(styleDim.Render("  this machine stays on your account until you unlink it on its page under My Nodes (app.teraflock.com/nodes)"))
 			return nil
 		},
 	}

@@ -55,10 +55,11 @@ cask "tera" do
             launchctl: "dev.teraflock.flockd"
 
   caveats <<~EOS
-    To join the mesh you need an invite from teraflock.ai — then:
-      tera login      # connects this Mac: asks for a code from app.teraflock.com/connect
-      tera up         # installs and starts the background service
-      tera dashboard  # watch it earn
+    Get a claim code at https://app.teraflock.com/connect
+    (or use the code on your invite page), then:
+      tera login --claim-code <code>   # claim this Mac
+      tera up                          # install and start the background service
+      tera dashboard                   # watch it earn
   EOS
 end
 EOF

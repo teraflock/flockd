@@ -346,7 +346,7 @@ these are hard rules, enforced by the governor and its test suite:
 | never drain your battery | `serve_on_battery = false` by default |
 | never cook your laptop | `max_temp_celsius` pause threshold (Linux thermal zones; no temperature source on macOS or Windows yet, so it is inert there) |
 | you set the schedule | `serve = scheduled` + windows like `22:00-08:00` |
-| clean exit | `tera uninstall --purge` removes everything |
+| clean exit | `curl -fsSL https://teraflock.ai/uninstall.sh \| sh` removes everything (`tera uninstall --purge` removes the service and its data, not the programs) |
 
 ## Hardware support
 
