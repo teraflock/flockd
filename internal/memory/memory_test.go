@@ -111,3 +111,52 @@ func TestMediaFootprintMB(t *testing.T) {
 		}
 	}
 }
+
+func TestResidentBytes(t *testing.T) {
+	const (
+		qwen4File  = 32897838496 // Qwen4 35B A3B Q4_K_M, three parts
+		qwen4Table = 11520258048 // per_layer_token_embd.weight
+	)
+	// Nine tenths of the table are not charged.
+	if got, want := ResidentBytes(qwen4File, qwen4Table), int64(qwen4File-10368232243); got != want {
+		t.Errorf("ResidentBytes(qwen4) = %d, want %d", got, want)
+	}
+	// No on-demand part: the whole file.
+	if got := ResidentBytes(qwen4File, 0); got != qwen4File {
+		t.Errorf("no on-demand bytes: %d, want the file", got)
+	}
+	// A figure that cannot be right is ignored, never trusted.
+	for _, bad := range []int64{-1, qwen4File, qwen4File + 1} {
+		if got := ResidentBytes(qwen4File, bad); got != qwen4File {
+			t.Errorf("ResidentBytes(file, %d) = %d, want the file", bad, got)
+		}
+	}
+}
+
+// The case the field exists for: an M3 Max with a 48 GB budget and a 35B
+// model already charged 20.8 GB. Sized from its whole download, Qwen4 35B
+// needs about 37 GB at the smallest layout and is refused; sized from what
+// it holds in memory it fits, with a usable context.
+func TestOnDemandTableLetsQwen4FitBesideAnother35B(t *testing.T) {
+	const (
+		file   = 32897838496
+		table  = 11520258048
+		kv     = 80 * 1024 // bytes per context token, from the GGUF header
+		budget = 48 * 1024
+		used   = 20800
+	)
+	whole := PlanInput{FileBytes: file, KVBytesPerToken: kv, Window: 1 << 20, Slots: 2, MaxCtx: 16384, BudgetMB: budget, UsedMB: used}
+	if need := whole.EstimateAt(FloorContext(whole)); used+need <= budget {
+		t.Fatalf("whole file: needs %d MB beside %d of %d; the test no longer shows the problem", need, used, budget)
+	}
+	lazy := whole
+	lazy.FileBytes = ResidentBytes(file, table)
+	need := lazy.EstimateAt(FloorContext(lazy))
+	if used+need > budget {
+		t.Fatalf("on-demand table counted: still needs %d MB beside %d of %d", need, used, budget)
+	}
+	p := PlanContext(lazy)
+	if p.CtxPerSlot < 8192 || used+p.EstimateMB > budget {
+		t.Errorf("plan beside the other model: %+v", p)
+	}
+}

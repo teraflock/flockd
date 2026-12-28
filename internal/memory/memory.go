@@ -50,6 +50,26 @@ const (
 	unifiedFraction = 0.5
 )
 
+// onDemandResidentFraction is how much of a table the runtime reads from
+// disk on demand is charged as held in memory. Rows are paged in as
+// tokens touch them and the kernel can drop them again; on an M3 Max,
+// Qwen4 35B (Q4_K_M, 11.5 GB table) stayed under the size of its other
+// weights after long generations and an image (2026-12-27). A tenth
+// leaves room for a workload that touches far more of it than that.
+const onDemandResidentFraction = 0.1
+
+// ResidentBytes is the part of a model's files the estimate treats as
+// held in memory: everything but nine tenths of the bytes its catalog
+// entry says are read on demand. An on-demand figure that is not smaller
+// than the file is ignored: the entry is wrong, and the whole file is the
+// safe reading.
+func ResidentBytes(fileBytes, onDemandBytes int64) int64 {
+	if onDemandBytes <= 0 || onDemandBytes >= fileBytes {
+		return fileBytes
+	}
+	return fileBytes - int64(float64(onDemandBytes)*(1-onDemandResidentFraction))
+}
+
 // EstimateMB predicts the physical footprint of loading a model before it
 // is loaded:
 //

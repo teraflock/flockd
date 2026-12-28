@@ -471,6 +471,10 @@ func (s *Service) loadInstance(ctx context.Context, id, origin string, asDefault
 			fileBytes = int64(pspec.GetSizeBytes())
 		}
 	}
+	// A table the runtime reads from disk on demand is not held in memory
+	// whole: the estimate, and the KV heuristic that scales with it, work
+	// from what is.
+	fileBytes = memory.ResidentBytes(fileBytes, int64(entry.OnDemandBytes))
 	// One snapshot of the operator's plan limits for the whole load: they
 	// can change under a running daemon (PUT /api/v1/limits).
 	lim := s.PlanLimits()

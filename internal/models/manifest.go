@@ -52,6 +52,13 @@ type CatalogModel struct {
 	PayoutClass   string  `yaml:"payout_class" json:"payout_class"`
 	ContextLength uint32  `yaml:"context_length" json:"context_length"`
 	Embeddings    bool    `yaml:"embeddings" json:"embeddings"`
+	// OnDemandBytes is the part of SizeBytes the runtime reads from disk
+	// as it needs it and never holds whole in memory: a row-lookup table
+	// such as Qwen4's per-layer token embedding (11.5 GB of a 32.9 GB
+	// download). The memory estimate charges a fraction of it
+	// (memory.ResidentBytes). 0, and absent from catalogs that predate
+	// the field: the whole file counts.
+	OnDemandBytes uint64 `yaml:"on_demand_bytes" json:"on_demand_bytes,omitempty"`
 	// Decision marks a typed decision model (served for /v1/systemone,
 	// never for chat). Mutually exclusive with Embeddings; absent (false)
 	// in catalogs that predate the field.

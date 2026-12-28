@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -175,5 +176,18 @@ func TestFetchCatalogConditional(t *testing.T) {
 	c, stamp2, err := FetchCatalog(ctx, "", srv.URL, nil, stamp)
 	if err != nil || len(c.Models) != 2 || stamp2.ETag != `"v2"` {
 		t.Fatalf("changed catalog: %v %+v %v", c, stamp2, err)
+	}
+}
+
+// on_demand_bytes is read from the hosted catalog's JSON, and an entry
+// without it reads as zero.
+func TestCatalogModelOnDemandBytes(t *testing.T) {
+	var got []CatalogModel
+	raw := `[{"id":"a","size_bytes":32897838496,"on_demand_bytes":11520258048},{"id":"b","size_bytes":5}]`
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got[0].OnDemandBytes != 11520258048 || got[1].OnDemandBytes != 0 {
+		t.Fatalf("on_demand_bytes = %d, %d", got[0].OnDemandBytes, got[1].OnDemandBytes)
 	}
 }
