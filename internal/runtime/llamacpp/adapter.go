@@ -612,6 +612,9 @@ type oaStreamChunk struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
+	// Error is set on the event llama-server sends when a request fails
+	// after the stream opened: an object with a message, or a string.
+	Error json.RawMessage `json:"error"`
 	// Timings is on every chunk of a request sent with timings_per_token.
 	// prompt_n is the prompt tokens evaluated for this request and cache_n
 	// those reused from the slot's cache: together they are the final
@@ -693,6 +696,16 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 		var c oaStreamChunk
 		if err := json.Unmarshal([]byte(payload), &c); err != nil {
 			send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: fmt.Sprintf("llamacpp: bad stream chunk: %v", err)})
+			return
+		}
+		// A request that fails after the stream opened arrives as an
+		// event carrying `error` and no choices, under HTTP 200. Without
+		// this it ended the stream as an empty, successful completion:
+		// a llama-server whose Metal context was lost answered every
+		// request with "Compute error." and the node returned "" with
+		// finish_reason stop (2026-12-28).
+		if len(c.Error) > 0 && string(c.Error) != "null" {
+			send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: "llamacpp: " + streamErrorMessage(c.Error)})
 			return
 		}
 		if c.Usage != nil {
@@ -872,6 +885,27 @@ func (i *instance) decide(ctx context.Context, req rt.CompletionRequest) (rt.Tok
 func (i *instance) overBatch(status int, msg string) bool {
 	return i.batchIsContext && status == http.StatusInternalServerError &&
 		strings.Contains(msg, "too large to process") && strings.Contains(msg, "batch size")
+}
+
+// streamErrorMessage reads the `error` value of a stream event: its
+// message when it is an object, the string when it is one, else the raw
+// value (truncated).
+func streamErrorMessage(raw json.RawMessage) string {
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &obj) == nil && obj.Message != "" {
+		return obj.Message
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil && str != "" {
+		return str
+	}
+	msg := strings.TrimSpace(string(raw))
+	if len(msg) > 512 {
+		msg = msg[:512]
+	}
+	return msg
 }
 
 // runtimeErrorMessage extracts llama-server's `error.message`, falling

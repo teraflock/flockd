@@ -246,7 +246,7 @@ func (s *Service) Resize(ctx context.Context, id string, target int) (from, to i
 	now := time.Now()
 	s.mu.Lock()
 	if li, ok := s.loads[id]; ok {
-		li.EstimateMB, li.MeasuredMB, li.VRAMSeq = plan.EstimateMB, 0, s.vramSampleSeq
+		li.EstimateMB, li.MeasuredMB, li.PeakMB, li.VRAMSeq = plan.EstimateMB, 0, 0, s.vramSampleSeq
 		li.Slots, li.CtxPerSlot = plan.Slots, plan.CtxPerSlot
 		li.Resized, li.SatSince, li.LowSince = now, time.Time{}, time.Time{}
 	}

@@ -30,7 +30,13 @@ type loadInfo struct {
 	Origin     string
 	EstimateMB int64 // pre-load prediction (memory.EstimateMB)
 	MeasuredMB int64 // last runtime footprint sample; 0 = not yet measured
-	LoadedAt   time.Time
+	// PeakMB is the highest footprint sample of this load. Admission
+	// charges it, not the latest sample: mmap'd weights leave the process's
+	// resident size when the model idles or memory is short, and come back
+	// in full with the next request. Charging the latest sample let a node
+	// load models into room that the idle ones still needed.
+	PeakMB   int64
+	LoadedAt time.Time
 	// VRAMSeq is the VRAM sample sequence at load time. A model loaded
 	// since the last card read (VRAMSeq == current sequence) is charged at
 	// its estimate on top of the sample; clocks are too coarse on some
@@ -125,7 +131,9 @@ func (s *Service) Memory() MemorySnapshot {
 }
 
 // footprintLocked is a loaded model's current charge against the budget:
-// the measured footprint once one exists, else the pre-load estimate. On
+// the highest measured footprint of this load once one exists (PeakMB:
+// what the model needs when it is answering, not what it holds while
+// idle), else the pre-load estimate. On
 // discrete GPUs the host-side measurement misses VRAM, so the per-model
 // figure stays the estimate; the card-wide VRAM sample replaces the sum
 // in usedLocked instead.
@@ -139,11 +147,11 @@ func (s *Service) footprintLocked(id string) int64 {
 	if !ok {
 		return 0
 	}
-	if li.MeasuredMB > 0 && !memory.Discrete(s.Hardware) {
+	if li.PeakMB > 0 && !memory.Discrete(s.Hardware) {
 		if li.Fixed {
-			return max(li.MeasuredMB, li.EstimateMB)
+			return max(li.PeakMB, li.EstimateMB)
 		}
-		return li.MeasuredMB
+		return li.PeakMB
 	}
 	return li.EstimateMB
 }
@@ -339,6 +347,7 @@ func (s *Service) Measure(ctx context.Context) {
 		s.mu.Lock()
 		if li, ok := s.loads[m.Spec.ID]; ok {
 			li.MeasuredMB = st.MemUsedMB
+			li.PeakMB = max(li.PeakMB, st.MemUsedMB)
 		}
 		s.mu.Unlock()
 	}

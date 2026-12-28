@@ -506,3 +506,44 @@ func TestTransparentImagePartsAreFlattenedOnTheWayToTheRuntime(t *testing.T) {
 		t.Errorf("transparent pixel reached the runtime as %v, want white", got)
 	}
 }
+
+// A failure after the stream opened is an event with `error` and no
+// choices, under HTTP 200. It must end the stream as an error, never as
+// an empty completion that stopped normally.
+func TestParseSSEErrorEventIsAnError(t *testing.T) {
+	for name, body := range map[string]string{
+		"object":           "data: {\"error\":{\"code\":500,\"message\":\"Compute error.\",\"type\":\"server_error\"}}\n\n",
+		"string":           "data: {\"error\":\"Compute error.\"}\n\n",
+		"after some text":  "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"error\":{\"message\":\"Compute error.\"}}\n\ndata: [DONE]\n\n",
+		"followed by done": "data: {\"error\":{\"message\":\"Compute error.\"}}\n\ndata: [DONE]\n\n",
+	} {
+		ch := make(chan rt.Chunk, 8)
+		resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
+		parseSSE(context.Background(), resp, ch)
+		close(ch)
+		var last rt.Chunk
+		for c := range ch {
+			last = c
+		}
+		if !last.Done || last.FinishReason != "error" || !strings.Contains(last.Err, "Compute error.") {
+			t.Errorf("%s: last chunk = %+v, want Done with finish_reason error carrying the message", name, last)
+		}
+	}
+}
+
+// A null or absent `error` is not one.
+func TestParseSSEWithoutErrorStops(t *testing.T) {
+	body := "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	ch := make(chan rt.Chunk, 8)
+	parseSSE(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(body))}, ch)
+	close(ch)
+	var text string
+	var last rt.Chunk
+	for c := range ch {
+		text += c.Delta
+		last = c
+	}
+	if text != "Hi" || last.FinishReason != "stop" || last.Err != "" {
+		t.Errorf("text %q, last chunk %+v", text, last)
+	}
+}

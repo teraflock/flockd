@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,5 +422,106 @@ func TestDiscreteAdmissionUsesVRAMSample(t *testing.T) {
 	}
 	if m := svc.Memory(); m.UsedMB != 6000 {
 		t.Fatalf("after loading b: used = %d, want 2000 sample + 4000 estimate", m.UsedMB)
+	}
+}
+
+// swingFootprint is an instance whose measured footprint is whatever the
+// test last stored: a model whose mmap'd weights are resident while it
+// answers and gone from the process's resident size once it idles.
+type swingFootprint struct {
+	rt.Instance
+	mb *atomic.Int64
+}
+
+func (i swingFootprint) Health(ctx context.Context) (rt.Stats, error) {
+	st, err := i.Instance.Health(ctx)
+	st.MemUsedMB = i.mb.Load()
+	return st, err
+}
+
+type swingRuntime struct {
+	rt.Runtime
+	mb *atomic.Int64
+}
+
+func (r swingRuntime) Load(ctx context.Context, m rt.ModelSpec, res rt.ResourceBudget) (rt.Instance, error) {
+	inst, err := r.Runtime.Load(ctx, m, res)
+	if err != nil {
+		return nil, err
+	}
+	return swingFootprint{inst, r.mb}, nil
+}
+
+// A model is charged the highest footprint measured for its load, not the
+// latest. On 2026-12-28 an M3 Max with a 48 GB budget measured two idle
+// 35B models at 1.5 and 2.4 GB (their mmap'd weights had left the resident
+// size), admitted a third model beside them, and then timed out on every
+// request once all three were asked to answer.
+func TestAdmissionChargesThePeakFootprint(t *testing.T) {
+	ctx := context.Background()
+	svc, eng := memHarness(t, map[string]int64{"big": 30000, "other": 24000}, 0)
+	var mb atomic.Int64
+	svc.Loader = swingRuntime{svc.Loader.(rt.Runtime), &mb}
+	svc.SetMemoryBudgetMB(48000)
+
+	if err := svc.Load(ctx, "big"); err != nil { // the default: never evicted
+		t.Fatal(err)
+	}
+	mb.Store(21000) // answering: the weights are resident
+	svc.Measure(ctx)
+	if got := svc.Memory().Models["big"]; got != 21000 {
+		t.Fatalf("while answering: charged %d MB, want the measured 21000", got)
+	}
+	mb.Store(1500) // idle: the kernel dropped the mapped pages
+	svc.Measure(ctx)
+	m := svc.Memory()
+	if m.Models["big"] != 21000 || m.UsedMB != 21000 {
+		t.Fatalf("idle at 1500 MB: charged %d MB, %d used; want the peak 21000", m.Models["big"], m.UsedMB)
+	}
+	if m.HostMB != 1500 {
+		t.Errorf("host footprint = %d MB, want the latest sample 1500", m.HostMB)
+	}
+
+	// 21000 + 24000 fits in 48000; a second copy of that would not.
+	if err := svc.Load(ctx, "other"); err != nil {
+		t.Fatalf("load other beside a model charged 21000 of 48000 MB: %v", err)
+	}
+	mb.Store(24000)
+	svc.Measure(ctx)
+	mb.Store(1500)
+	svc.Measure(ctx)
+	if used := svc.Memory().UsedMB; used != 48000 {
+		t.Fatalf("two idle models with peaks of 24000 MB each: %d MB used, want 48000", used)
+	}
+	if got := fmt.Sprint(loadedIDs(eng)); got != "[big other]" {
+		t.Fatalf("loaded = %s", got)
+	}
+}
+
+// A reload starts from the estimate again: the peak belongs to the load
+// that measured it.
+func TestPeakFootprintDoesNotOutliveTheLoad(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := memHarness(t, map[string]int64{"def": 100, "a": 4000}, 0)
+	var mb atomic.Int64
+	svc.Loader = swingRuntime{svc.Loader.(rt.Runtime), &mb}
+	for _, id := range []string{"def", "a"} {
+		if err := svc.Load(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.Store(9000)
+	svc.Measure(ctx)
+	if got := svc.Memory().Models["a"]; got != 9000 {
+		t.Fatalf("charged %d MB, want 9000", got)
+	}
+	if err := svc.Unload(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Load(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.Memory().Models["a"]; got != 4000 {
+		t.Fatalf("after a reload: charged %d MB, want the estimate 4000", got)
 	}
 }

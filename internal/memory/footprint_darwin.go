@@ -17,10 +17,30 @@ import (
 // exactly this, see runtime/sys_darwin.go). Release builds are
 // CGO_ENABLED=0 (.goreleaser.yaml) and stay that way.
 //
-// Alternatives measured on an M3 Max against a 14 GB llama-server:
-// `ps -o rss=` reported 1.5 MB (useless for an mmap-heavy process),
-// `top -l 1 -pid` agreed but takes ~0.7 s per sample and rounds to whole
-// GB above 10 GB, `vmmap -summary` agreed but takes ~6 s.
+// The footprint is the larger of two of its counters:
+//
+//   - ri_phys_footprint: what Activity Monitor shows. It holds the KV
+//     cache, the compute buffers and anything else the process allocated,
+//     and it does not shrink under memory pressure.
+//   - ri_resident_size: resident pages including file-backed ones, which
+//     is where mmap'd GGUF weights are when the Metal backend uses the
+//     mapping in place instead of copying it. Those pages are not in the
+//     footprint at all, and the kernel drops them when the model sits
+//     idle or memory is short.
+//
+// Which counter holds the weights depends on the llama.cpp build. On an
+// M3 Max, llamacpp-b9892 held a 14 GB model in the footprint while
+// `ps -o rss=` said 1.5 MB; llamacpp-b13368-1 holds a 21 GB model in the
+// resident size (20.5 GB) while the footprint says 1.8 GB (2026-12-28).
+// Reading only the footprint charged three large models 9 GB between
+// them, admission let all three load on a 64 GB machine, and every
+// request then timed out. Taking the larger counter is right for both,
+// and matches the choice on Windows (footprint_windows.go). Because the
+// resident size falls when a model idles, admission charges the highest
+// figure seen for a load, not the latest (modelops.footprintLocked).
+//
+// Alternatives measured: `top -l 1 -pid` takes ~0.7 s per sample and
+// rounds to whole GB above 10 GB, `vmmap -summary` takes ~6 s.
 
 //go:cgo_import_dynamic libc_proc_pid_rusage proc_pid_rusage "/usr/lib/libSystem.B.dylib"
 
@@ -62,5 +82,10 @@ func processFootprintBytes(pid int) (uint64, error) {
 		}
 		return 0, fmt.Errorf("memory: proc_pid_rusage(%d): %w", pid, syscall.Errno(e))
 	}
-	return info.PhysFootprint, nil
+	return footprintOf(info), nil
+}
+
+// footprintOf is what a process is charged: see the note at the top.
+func footprintOf(info rusageInfo) uint64 {
+	return max(info.PhysFootprint, info.ResidentSize)
 }
