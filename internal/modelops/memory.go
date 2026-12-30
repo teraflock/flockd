@@ -175,7 +175,8 @@ func (s *Service) hostFootprintLocked(id string) int64 {
 // yet), and never less than the models it saw are charged when one of
 // them is a speech or image model; otherwise the sum of per-model
 // footprints. A model unloaded since
-// the sample still counts until the next tick — the conservative side.
+// the sample still counts until the card is read again: at the next tick,
+// or by admission when a load does not fit.
 func (s *Service) usedLocked() int64 {
 	var used int64
 	if memory.Discrete(s.Hardware) && !s.vramSampledAt.IsZero() {
@@ -247,6 +248,14 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 	if budget <= 0 {
 		return nil // no budget known: nothing to enforce
 	}
+	if s.usedMB()+estimateMB <= budget {
+		return nil
+	}
+	// Over budget by the last figure. On a discrete GPU that figure is a
+	// card sample up to a housekeeping tick old, so what was unloaded since
+	// still counts: read the card again before anything has to go, and
+	// after everything that does.
+	s.sampleVRAM(ctx)
 	used := s.usedMB()
 	if used+estimateMB <= budget {
 		return nil
@@ -254,6 +263,7 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 	// First resort: idle models that grew with demand give their extra
 	// slots back (flockd#54). Unloading whole models comes after.
 	if s.shrinkForRoom(ctx, id) {
+		s.sampleVRAM(ctx)
 		if used = s.usedMB(); used+estimateMB <= budget {
 			return nil
 		}
@@ -270,6 +280,7 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 		lastUsed time.Time
 	}
 	var cands []cand
+	var idleMB int64 // what the candidates are charged
 	s.mu.Lock()
 	for _, m := range s.Eng.Models() {
 		mid := m.Spec.ID
@@ -280,10 +291,20 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 		if !ok || u.Inflight > 0 {
 			continue
 		}
+		idleMB += s.footprintLocked(mid)
 		li := s.loads[mid]
 		cands = append(cands, cand{id: mid, mesh: li != nil && li.Origin == models.OriginMesh, standIn: mid == def, lastUsed: u.LastUsed})
 	}
 	s.mu.Unlock()
+	// If the load would not fit with every idle model gone, none of them
+	// goes: it would fail all the same, and take models customers use down
+	// with it. The default loads whatever the budget says (below), and gets
+	// all the room there is.
+	loadsAnyway := canBeDefault && (asDefault || def == "" || id == def)
+	if !loadsAnyway && used-idleMB+estimateMB > budget {
+		return fmt.Errorf("%w: %s needs ~%d MB, %d of %d MB in use and unloading the idle models (~%d MB) would not make enough room",
+			ErrOverMemory, id, estimateMB, used, budget, idleMB)
+	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].standIn != cands[j].standIn {
 			return cands[j].standIn // the model answering bare requests goes last
@@ -307,6 +328,7 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 			s.log().Warn("admission unload skipped", "model", c.id, "err", err)
 			continue
 		}
+		s.sampleVRAM(ctx)
 		used = s.usedMB()
 	}
 	if used+estimateMB > budget {
@@ -333,9 +355,8 @@ func (s *Service) admit(ctx context.Context, id string, estimateMB int64, asDefa
 // Measure samples every loaded runtime's footprint and replaces the
 // estimates. Cheap on macOS/Linux/Windows (one syscall / one procfs read
 // per process, inside Instance.Health). On a discrete GPU it also takes
-// one sample of used VRAM (nvidia-smi, or amdgpu sysfs / rocm-smi; ≤ 1
-// call per housekeeping tick, 3 s timeout; a failure keeps the previous
-// figure or the estimates).
+// one sample of used VRAM (nvidia-smi, or amdgpu sysfs / rocm-smi; 3 s
+// timeout; a failure keeps the previous figure or the estimates).
 func (s *Service) Measure(ctx context.Context) {
 	for _, m := range s.Eng.Models() {
 		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -351,6 +372,14 @@ func (s *Service) Measure(ctx context.Context) {
 		}
 		s.mu.Unlock()
 	}
+	s.sampleVRAM(ctx)
+}
+
+// sampleVRAM reads the card's used memory now; a no-op without a discrete
+// GPU. Besides the housekeeping tick, admission calls it when a load does
+// not fit, where a figure from before the last unload is worse than the
+// one call it costs. A failed read keeps the previous figure.
+func (s *Service) sampleVRAM(ctx context.Context) {
 	if !memory.Discrete(s.Hardware) {
 		return
 	}

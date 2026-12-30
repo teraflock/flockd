@@ -129,8 +129,8 @@ max_ram_mb       = 0    # memory budget for LOADED models. 0 = auto: half of
                         # discrete GPUs. A load that would exceed it first
                         # unloads idle models (mesh-placed before yours, least
                         # recently used first, never the default model, never
-                        # one serving a request); if that is not enough the
-                        # load is refused — mesh placements then stay on disk
+                        # one serving a request); if that would not be enough
+                        # none is unloaded and the load is refused — mesh placements then stay on disk
                         # as `cached`. Live via PUT /api/v1/limits max_ram_mb.
 max_concurrent   = 0    # slot ceiling per model and the node's dispatch cap;
                         # 0 = auto by accelerator class (16 with a GPU or
@@ -246,7 +246,8 @@ login_url = "https://teraflock.ai/claim"   # the invite page; unused since `tera
   `--ctx-size`, which llama-server splits across its slots, so the KV term
   is counted once regardless of `max_concurrent`), or the catalog's
   `min_ram_mb` if larger. On a discrete GPU the card's used memory is
-  sampled every housekeeping tick (30 s, 3 s timeout) and replaces the
+  sampled every housekeeping tick (30 s, 3 s timeout), and again when a load
+  does not fit and after each model unloaded for it. It replaces the
   estimates for admission and the heartbeat's `vram_used_mb`: NVIDIA via
   `nvidia-smi` (Linux and Windows), AMD via the amdgpu driver's sysfs
   `mem_info_vram_used` or, failing that, `rocm-smi --showmeminfo vram`

@@ -105,13 +105,14 @@ func TestAdmissionEvictsIdleMeshFirstNeverDefault(t *testing.T) {
 		t.Fatalf("after p: loaded = %v", got)
 	}
 
-	// q needs 5000: even with p gone, def (1000) + q exceeds the budget.
+	// q needs 5000: even with p gone, def (1000) + q exceeds the budget, so
+	// p is not unloaded for nothing (flockd#79).
 	err := svc.Load(ctx, "q")
 	if !errors.Is(err, ErrOverMemory) {
 		t.Fatalf("err = %v, want ErrOverMemory", err)
 	}
-	if got := loadedIDs(eng); fmt.Sprint(got) != "[def]" {
-		t.Fatalf("after q: loaded = %v (default must survive)", got)
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[def p]" {
+		t.Fatalf("after q: loaded = %v (nothing may go for a load that cannot fit)", got)
 	}
 	if !svc.Mgr.Has("q") {
 		t.Fatal("over-memory load must leave the artifact on disk (cached)")
@@ -422,6 +423,132 @@ func TestDiscreteAdmissionUsesVRAMSample(t *testing.T) {
 	}
 	if m := svc.Memory(); m.UsedMB != 6000 {
 		t.Fatalf("after loading b: used = %d, want 2000 sample + 4000 estimate", m.UsedMB)
+	}
+}
+
+// cardHarness is a node with a discrete GPU whose card really holds actual
+// MB for each loaded model, plus other (another program's). The default
+// model is "def".
+func cardHarness(t *testing.T, estimate, actual map[string]int64, budget int64, other *int64) (*Service, *engine.Engine) {
+	t.Helper()
+	svc, eng := memHarness(t, estimate, 0)
+	svc.Hardware = &typesv1.CapabilityProfile{RamTotalMb: 32768, Gpus: []*typesv1.GpuInfo{{Vendor: "nvidia", VramMb: 24576}}}
+	svc.SetMemoryBudgetMB(budget)
+	svc.VRAM = memory.NewVRAMSampler(svc.Hardware, quietLog())
+	svc.VRAM.Query = func(context.Context) (int64, error) {
+		used := *other
+		for _, m := range eng.Models() {
+			used += actual[m.Spec.ID]
+		}
+		return used, nil
+	}
+	return svc, eng
+}
+
+func loadAll(t *testing.T, svc *Service, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := svc.LoadInstanceOrigin(context.Background(), id, models.OriginMesh); err != nil {
+			t.Fatalf("load %s: %v", id, err)
+		}
+		time.Sleep(2 * time.Millisecond) // a clear least-recently-used order
+	}
+}
+
+// The card is read once per tick, so an unload did not lower the figure
+// admission went by: it unloaded every idle model, one after another, and
+// then refused the load anyway (flockd#79).
+func TestDiscreteAdmissionUnloadsOnlyWhatItNeeds(t *testing.T) {
+	mb := map[string]int64{"def": 4000, "old": 3000, "mid": 2000, "embed": 1000, "new": 4000}
+	var other int64
+	svc, eng := cardHarness(t, mb, mb, 11000, &other)
+	loadAll(t, svc, "def", "old", "mid", "embed")
+	svc.Measure(context.Background()) // the tick: 10000 MB on the card
+	if err := svc.Load(context.Background(), "new"); err != nil {
+		t.Fatalf("load with an idle model of 3000 MB to give up: %v", err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[def embed mid new]" {
+		t.Fatalf("loaded = %v; only the least recently used model had to go", got)
+	}
+}
+
+// Memory that was freed since the tick (a model evicted a moment ago,
+// another program that ended) is there to use: nothing has to go for it.
+func TestDiscreteAdmissionSeesMemoryFreedSinceTheTick(t *testing.T) {
+	mb := map[string]int64{"def": 4000, "embed": 1000, "new": 4000}
+	other := int64(5000)
+	svc, eng := cardHarness(t, mb, mb, 11000, &other)
+	loadAll(t, svc, "def", "embed")
+	svc.Measure(context.Background())
+	other = 0
+	if err := svc.Load(context.Background(), "new"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[def embed new]" {
+		t.Fatalf("loaded = %v; there was room without unloading anything", got)
+	}
+}
+
+// A load that would not fit with every idle model gone leaves them alone.
+func TestDiscreteAdmissionUnloadsNothingForALoadThatCannotFit(t *testing.T) {
+	mb := map[string]int64{"def": 4000, "a": 2000, "b": 1000, "huge": 8000}
+	var other int64
+	svc, eng := cardHarness(t, mb, mb, 11000, &other)
+	loadAll(t, svc, "def", "a", "b")
+	svc.Measure(context.Background())
+	if err := svc.Load(context.Background(), "huge"); !errors.Is(err, ErrOverMemory) {
+		t.Fatalf("err = %v, want ErrOverMemory", err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[a b def]" {
+		t.Fatalf("loaded = %v; nothing may go for a load that cannot fit", got)
+	}
+}
+
+// The same when it is another program that fills the card.
+func TestDiscreteAdmissionUnloadsNothingWhenAnotherProgramHasTheCard(t *testing.T) {
+	mb := map[string]int64{"def": 2000, "a": 1000, "new": 3000}
+	other := int64(6500)
+	svc, eng := cardHarness(t, mb, mb, 11000, &other)
+	loadAll(t, svc, "def", "a")
+	svc.Measure(context.Background())
+	if err := svc.Load(context.Background(), "new"); !errors.Is(err, ErrOverMemory) {
+		t.Fatalf("err = %v, want ErrOverMemory", err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[a def]" {
+		t.Fatalf("loaded = %v; nothing may go for a load that cannot fit", got)
+	}
+}
+
+// What a model is charged is an estimate, and the card has the last word.
+// Here the default is charged more than it holds, so the models that
+// stay seem to leave no room; the card says there is, once "a" is gone.
+func TestDiscreteAdmissionTriesALoadTheCardHasRoomFor(t *testing.T) {
+	estimate := map[string]int64{"def": 6000, "a": 3000, "new": 6000}
+	actual := map[string]int64{"def": 4000, "a": 3000, "new": 6000}
+	var other int64
+	svc, eng := cardHarness(t, estimate, actual, 11000, &other)
+	loadAll(t, svc, "def", "a")
+	if err := svc.Load(context.Background(), "new"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[def new]" {
+		t.Fatalf("loaded = %v", got)
+	}
+}
+
+// The operator's default loads over budget, and still gets all the room
+// the idle models can give.
+func TestDiscreteDefaultStillGetsAllTheRoom(t *testing.T) {
+	mb := map[string]int64{"stand-in": 2000, "a": 2000, "big": 12000}
+	var other int64
+	svc, eng := cardHarness(t, mb, mb, 11000, &other)
+	loadAll(t, svc, "stand-in", "a")
+	svc.Measure(context.Background())
+	if _, err := svc.LoadDefault(context.Background(), "big"); err != nil {
+		t.Fatalf("default model refused: %v", err)
+	}
+	if got := loadedIDs(eng); fmt.Sprint(got) != "[big]" {
+		t.Fatalf("loaded = %v; the default is over budget, every idle model makes room", got)
 	}
 }
 

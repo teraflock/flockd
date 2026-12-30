@@ -17,8 +17,8 @@ import (
 
 // Discrete GPUs keep the weights in VRAM, which the host-side footprint
 // (proc_pid_rusage / smaps_rollup / GetProcessMemoryInfo) cannot see. The
-// daemon therefore samples the card's used memory — at most once per
-// housekeeping tick, with a short timeout — and charges admission and the
+// daemon therefore samples the card's used memory — once per housekeeping
+// tick and when a load does not fit, with a short timeout — and charges admission and the
 // heartbeat's vram_used_mb with the measurement instead of the pre-load
 // estimate. The figure is card-wide (compositor, other apps, every
 // llama-server on the box), which is the conservative side for admission.
