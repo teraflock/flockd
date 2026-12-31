@@ -125,6 +125,18 @@ type ClientInterface interface {
 	// Corresponds with POST /api/v1/enroll (the `EnrollNode` operationId).
 	EnrollNode(ctx context.Context, body EnrollNodeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetBrowserEnroll The browser sign-in in progress, if any
+	//
+	// Corresponds with GET /api/v1/enroll/browser (the `GetBrowserEnroll` operationId).
+	GetBrowserEnroll(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// StartBrowserEnroll Start a browser sign-in that enrolls this node
+	//
+	// The daemon opens a loopback listener and answers with the console URL to open in a browser on this machine. Once the signed-in operator confirms there, the console sends the browser back to the listener with a single-use claim code bound (PKCE) to this daemon, and the daemon enrolls itself live: nobody copies a code. Poll GET (or /api/v1/status `enrolled`) for the outcome. Calling it again while a sign-in is waiting returns the same URL.
+	//
+	// Corresponds with POST /api/v1/enroll/browser (the `StartBrowserEnroll` operationId).
+	StartBrowserEnroll(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetHealth Liveness probe
 	//
 	// The one unauthenticated management route: `tera up`, service managers, and the desktop app probe it before they hold a token.
@@ -326,6 +338,38 @@ func (c *Client) EnrollNodeWithBody(ctx context.Context, contentType string, bod
 // Corresponds with POST /api/v1/enroll (the `EnrollNode` operationId).
 func (c *Client) EnrollNode(ctx context.Context, body EnrollNodeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewEnrollNodeRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetBrowserEnroll The browser sign-in in progress, if any
+//
+// Corresponds with GET /api/v1/enroll/browser (the `GetBrowserEnroll` operationId).
+func (c *Client) GetBrowserEnroll(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetBrowserEnrollRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// StartBrowserEnroll Start a browser sign-in that enrolls this node
+//
+// The daemon opens a loopback listener and answers with the console URL to open in a browser on this machine. Once the signed-in operator confirms there, the console sends the browser back to the listener with a single-use claim code bound (PKCE) to this daemon, and the daemon enrolls itself live: nobody copies a code. Poll GET (or /api/v1/status `enrolled`) for the outcome. Calling it again while a sign-in is waiting returns the same URL.
+//
+// Corresponds with POST /api/v1/enroll/browser (the `StartBrowserEnroll` operationId).
+func (c *Client) StartBrowserEnroll(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewStartBrowserEnrollRequest(c.Server)
 	if err != nil {
 		return nil, err
 	}
@@ -775,6 +819,60 @@ func NewEnrollNodeRequestWithBody(server string, contentType string, body io.Rea
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewGetBrowserEnrollRequest constructs an http.Request for the GetBrowserEnroll method
+func NewGetBrowserEnrollRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/api/v1/enroll/browser")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewStartBrowserEnrollRequest constructs an http.Request for the StartBrowserEnroll method
+func NewStartBrowserEnrollRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/api/v1/enroll/browser")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
 
 	return req, nil
 }
@@ -1410,6 +1508,22 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /api/v1/enroll (the `EnrollNode` operationId).
 	EnrollNodeWithResponse(ctx context.Context, body EnrollNodeJSONRequestBody, reqEditors ...RequestEditorFn) (*EnrollNodeResponse, error)
 
+	// GetBrowserEnrollWithResponse The browser sign-in in progress, if any
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/v1/enroll/browser (the `GetBrowserEnroll` operationId).
+	GetBrowserEnrollWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetBrowserEnrollResponse, error)
+
+	// StartBrowserEnrollWithResponse Start a browser sign-in that enrolls this node
+	//
+	// The daemon opens a loopback listener and answers with the console URL to open in a browser on this machine. Once the signed-in operator confirms there, the console sends the browser back to the listener with a single-use claim code bound (PKCE) to this daemon, and the daemon enrolls itself live: nobody copies a code. Poll GET (or /api/v1/status `enrolled`) for the outcome. Calling it again while a sign-in is waiting returns the same URL.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/v1/enroll/browser (the `StartBrowserEnroll` operationId).
+	StartBrowserEnrollWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*StartBrowserEnrollResponse, error)
+
 	// GetHealthWithResponse Liveness probe
 	//
 	// The one unauthenticated management route: `tera up`, service managers, and the desktop app probe it before they hold a token.
@@ -1790,6 +1904,130 @@ func (r EnrollNodeResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r EnrollNodeResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GetBrowserEnrollResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *BrowserEnroll
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON501 the response for an HTTP 501 `application/json` response
+	JSON501 *Unsupported
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetBrowserEnrollResponse) GetJSON200() *BrowserEnroll {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetBrowserEnrollResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON501 returns the response for an HTTP 501 `application/json` response
+func (r GetBrowserEnrollResponse) GetJSON501() *Unsupported {
+	return r.JSON501
+}
+
+// GetBody returns the raw response body bytes
+func (r GetBrowserEnrollResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetBrowserEnrollResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetBrowserEnrollResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetBrowserEnrollResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type StartBrowserEnrollResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *BrowserEnroll
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Error
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *Error
+	// JSON501 the response for an HTTP 501 `application/json` response
+	JSON501 *Unsupported
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r StartBrowserEnrollResponse) GetJSON200() *BrowserEnroll {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r StartBrowserEnrollResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r StartBrowserEnrollResponse) GetJSON409() *Error {
+	return r.JSON409
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r StartBrowserEnrollResponse) GetJSON500() *Error {
+	return r.JSON500
+}
+
+// GetJSON501 returns the response for an HTTP 501 `application/json` response
+func (r StartBrowserEnrollResponse) GetJSON501() *Unsupported {
+	return r.JSON501
+}
+
+// GetBody returns the raw response body bytes
+func (r StartBrowserEnrollResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r StartBrowserEnrollResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r StartBrowserEnrollResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r StartBrowserEnrollResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -2734,6 +2972,34 @@ func (c *ClientWithResponses) EnrollNodeWithResponse(ctx context.Context, body E
 	return ParseEnrollNodeResponse(rsp)
 }
 
+// GetBrowserEnrollWithResponse The browser sign-in in progress, if any
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/v1/enroll/browser (the `GetBrowserEnroll` operationId).
+func (c *ClientWithResponses) GetBrowserEnrollWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetBrowserEnrollResponse, error) {
+	rsp, err := c.GetBrowserEnroll(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetBrowserEnrollResponse(rsp)
+}
+
+// StartBrowserEnrollWithResponse Start a browser sign-in that enrolls this node
+//
+// The daemon opens a loopback listener and answers with the console URL to open in a browser on this machine. Once the signed-in operator confirms there, the console sends the browser back to the listener with a single-use claim code bound (PKCE) to this daemon, and the daemon enrolls itself live: nobody copies a code. Poll GET (or /api/v1/status `enrolled`) for the outcome. Calling it again while a sign-in is waiting returns the same URL.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/v1/enroll/browser (the `StartBrowserEnroll` operationId).
+func (c *ClientWithResponses) StartBrowserEnrollWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*StartBrowserEnrollResponse, error) {
+	rsp, err := c.StartBrowserEnroll(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseStartBrowserEnrollResponse(rsp)
+}
+
 // GetHealthWithResponse Liveness probe
 //
 // The one unauthenticated management route: `tera up`, service managers, and the desktop app probe it before they hold a token.
@@ -3155,6 +3421,100 @@ func ParseEnrollNodeResponse(rsp *http.Response) (*EnrollNodeResponse, error) {
 			return nil, err
 		}
 		response.JSON502 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetBrowserEnrollResponse parses an HTTP response from a GetBrowserEnrollWithResponse call
+func ParseGetBrowserEnrollResponse(rsp *http.Response) (*GetBrowserEnrollResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetBrowserEnrollResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest BrowserEnroll
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest Unsupported
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseStartBrowserEnrollResponse parses an HTTP response from a StartBrowserEnrollWithResponse call
+func ParseStartBrowserEnrollResponse(rsp *http.Response) (*StartBrowserEnrollResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &StartBrowserEnrollResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest BrowserEnroll
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest Unsupported
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
 
 	}
 

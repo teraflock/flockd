@@ -294,6 +294,11 @@ type Enroll struct {
 	// answers a link that carries an invite token, which `tera login --url`
 	// takes whole. Kept so existing config files keep loading.
 	LoginURL string `koanf:"login_url"`
+	// ConnectURL is the console page a browser sign-in opens (the desktop
+	// app's "Sign in to connect", a plain `tera login`): any signed-in
+	// account confirms there and the page sends the browser back to the
+	// daemon's loopback listener with a claim code.
+	ConnectURL string `koanf:"connect_url"`
 }
 
 // Default returns the built-in defaults.
@@ -347,7 +352,8 @@ func Default() Config {
 			ReconnectMax:      2 * time.Minute,
 		},
 		Enroll: Enroll{
-			LoginURL: "https://teraflock.ai/claim",
+			LoginURL:   "https://teraflock.ai/claim",
+			ConnectURL: "https://app.teraflock.com/connect",
 		},
 		Update: Update{
 			FeedURL: "https://api.teraflock.ai/v1/versions",

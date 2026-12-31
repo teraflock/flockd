@@ -2,23 +2,26 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"strings"
+	"time"
+
+	"github.com/teraflock/flockd/internal/browser"
+	"github.com/teraflock/flockd/internal/enroll"
+	"github.com/teraflock/flockd/internal/localapi/gen"
 )
 
-// consoleConnectURL is where a signed-in operator gets a single-use claim
-// code for a machine. It is what a plain `tera login` sends people to.
-//
-// A plain `tera login` used to open the invite page (enroll.login_url)
-// with the loopback parameters and nothing else. That page only answers a
-// link that carries an invite token, so the command the README, the brew
-// caveats and install.sh all lead with ended on "That invite link doesn't
-// work". The console page needs no token: sign in, press the button, get a
-// code. The code comes back by paste rather than a loopback redirect, so
-// the same command works over SSH and on a box with no browser.
+// consoleConnectURL is where a signed-in account connects a machine. A
+// plain `tera login` at a local terminal opens it with the loopback
+// parameters (browserLogin): the page asks for one confirmation and sends
+// the browser back with a claim code bound to this machine. Over SSH, or
+// with no terminal, the same page shows a code to paste instead
+// (promptClaimCode), because the browser doing the sign-in is then on
+// another machine and cannot reach this one's loopback.
 const consoleConnectURL = "https://app.teraflock.com/connect"
 
 // claimCodeFromInput pulls the claim code out of what an operator pastes
@@ -105,4 +108,102 @@ func promptClaimCode(in io.Reader, out io.Writer, openBrowser func(string) error
 		}
 	}
 	return "", errNoClaimCode
+}
+
+// remoteSession reports an SSH login: the person's browser is on another
+// machine, so a loopback redirect would land nowhere.
+func remoteSession(getenv func(string) string) bool {
+	return getenv("SSH_CONNECTION") != "" || getenv("SSH_TTY") != "" || getenv("SSH_CLIENT") != ""
+}
+
+// browserLoginTimeout is how long `tera login` waits for the browser.
+const browserLoginTimeout = 10 * time.Minute
+
+// loginOutcome is what a browser sign-in leaves for cmdLogin: either the
+// running daemon enrolled itself (enrolled), or a code and verifier for
+// the file handoff a daemon start consumes.
+type loginOutcome struct {
+	enrolled            bool
+	claimCode, verifier string
+}
+
+// browserDaemon is the part of the local API client browserLogin uses.
+type browserDaemon interface {
+	StartBrowserEnroll(ctx context.Context) (gen.BrowserEnroll, error)
+	BrowserEnroll(ctx context.Context) (gen.BrowserEnroll, error)
+	Status(ctx context.Context) (gen.Status, error)
+}
+
+// browserLogin signs in through the console in a browser. With a running
+// daemon that has the browser endpoint, the daemon holds the listener and
+// enrolls itself live. Otherwise (daemon down, or older than the
+// endpoint) this process runs the same flow and returns the code for the
+// daemon's next start.
+func browserLogin(ctx context.Context, out io.Writer) (loginOutcome, error) {
+	ctx, cancel := context.WithTimeout(ctx, browserLoginTimeout)
+	defer cancel()
+	if cl, err := newClient(); err == nil {
+		if st, err := cl.StartBrowserEnroll(ctx); err == nil && st.Url != nil && *st.Url != "" {
+			announceLogin(out, *st.Url)
+			_ = browser.Open(*st.Url)
+			return waitDaemonLogin(ctx, out, cl, time.Second)
+		}
+	}
+	flow := &enroll.LoginFlow{
+		LoginURL: consoleConnectURL,
+		Done:     "the terminal",
+		OnURL:    func(u string) { announceLogin(out, u) },
+	}
+	res, _, err := flow.Run(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return loginOutcome{}, errLoginTimedOut
+		}
+		return loginOutcome{}, err
+	}
+	return loginOutcome{claimCode: res.ClaimCode, verifier: res.Verifier}, nil
+}
+
+var errLoginTimedOut = errors.New("sign-in was not finished in the browser: run `tera login` again, or get a code at " +
+	consoleConnectURL + " and run `tera login --claim-code <code>`")
+
+func announceLogin(out io.Writer, u string) {
+	fmt.Fprintln(out, "Opening your browser to connect this machine to your Teraflock account.")
+	fmt.Fprintln(out, "Sign in and press \"Connect this computer\". If the browser did not open, visit:")
+	fmt.Fprintln(out, " ", u)
+	fmt.Fprintln(out, styleDim.Render("  waiting… (Ctrl-C to stop; `tera login --claim-code <code>` works without a browser)"))
+}
+
+// waitDaemonLogin polls the daemon's sign-in until it ends.
+func waitDaemonLogin(ctx context.Context, out io.Writer, cl browserDaemon, every time.Duration) (loginOutcome, error) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return loginOutcome{}, errLoginTimedOut
+		case <-t.C:
+		}
+		st, err := cl.BrowserEnroll(ctx)
+		if err != nil {
+			continue // the daemon restarts its tunnel around enrollment; keep asking
+		}
+		switch st.State {
+		case gen.Enrolled:
+			id := ""
+			if s, err := cl.Status(ctx); err == nil {
+				id = s.NodeId
+			}
+			fmt.Fprintln(out, styleOK.Render("✓"), "connected — node id", id)
+			return loginOutcome{enrolled: true}, nil
+		case gen.Failed:
+			msg := "enrollment failed"
+			if st.Error != nil {
+				msg = *st.Error
+			}
+			return loginOutcome{}, errors.New(msg)
+		case gen.Idle:
+			return loginOutcome{}, errLoginTimedOut
+		}
+	}
 }

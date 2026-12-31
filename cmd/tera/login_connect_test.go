@@ -2,9 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/teraflock/flockd/internal/localapi/gen"
 )
 
 func TestClaimCodeFromInput(t *testing.T) {
@@ -88,4 +93,71 @@ func TestPromptClaimCode(t *testing.T) {
 			t.Fatalf("code=%q err=%v", code, err)
 		}
 	})
+}
+
+func TestRemoteSession(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	if remoteSession(env(nil)) {
+		t.Error("a local terminal read as remote")
+	}
+	for _, k := range []string{"SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"} {
+		if !remoteSession(env(map[string]string{k: "x"})) {
+			t.Errorf("%s set but not read as remote", k)
+		}
+	}
+}
+
+type fakeBrowserDaemon struct {
+	states []gen.BrowserEnroll
+	i      int
+}
+
+func (*fakeBrowserDaemon) StartBrowserEnroll(context.Context) (gen.BrowserEnroll, error) {
+	return gen.BrowserEnroll{}, nil
+}
+
+func (f *fakeBrowserDaemon) BrowserEnroll(context.Context) (gen.BrowserEnroll, error) {
+	st := f.states[min(f.i, len(f.states)-1)]
+	f.i++
+	return st, nil
+}
+
+func (*fakeBrowserDaemon) Status(context.Context) (gen.Status, error) {
+	return gen.Status{NodeId: "node-7"}, nil
+}
+
+func TestWaitDaemonLogin(t *testing.T) {
+	msg := "claim code rejected"
+	for _, tc := range []struct {
+		name     string
+		states   []gen.BrowserEnroll
+		enrolled bool
+		errHas   string
+	}{
+		{"enrolls", []gen.BrowserEnroll{{State: gen.Waiting}, {State: gen.Enrolling}, {State: gen.Enrolled}}, true, ""},
+		{"fails", []gen.BrowserEnroll{{State: gen.Waiting}, {State: gen.Failed, Error: &msg}}, false, msg},
+		{"runs out", []gen.BrowserEnroll{{State: gen.Waiting}, {State: gen.Idle}}, false, "not finished"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			got, err := waitDaemonLogin(context.Background(), &out, &fakeBrowserDaemon{states: tc.states}, time.Millisecond)
+			if got.enrolled != tc.enrolled {
+				t.Fatalf("enrolled = %v (err %v)", got.enrolled, err)
+			}
+			if tc.errHas == "" {
+				if err != nil || !strings.Contains(out.String(), "node-7") {
+					t.Fatalf("err = %v, out = %q", err, out.String())
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.errHas) {
+				t.Fatalf("err = %v, want it to mention %q", err, tc.errHas)
+			}
+		})
+	}
+
+	// Ctrl-C or the deadline ends the wait with the same remedy.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := waitDaemonLogin(ctx, io.Discard, &fakeBrowserDaemon{states: []gen.BrowserEnroll{{State: gen.Waiting}}}, time.Millisecond); !errors.Is(err, errLoginTimedOut) {
+		t.Fatalf("cancelled wait = %v", err)
+	}
 }

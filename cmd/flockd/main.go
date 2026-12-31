@@ -537,6 +537,7 @@ func run() error {
 	}
 
 	var enrollNow func(ctx context.Context, code string) error
+	var browserEnroll localapi.BrowserEnroller // nil interface in standalone mode
 	if cfg.Tunnel.Standalone {
 		coord, err := fakecoord.New()
 		if err != nil {
@@ -575,7 +576,7 @@ func run() error {
 		// Enrollment over the API (POST /api/v1/enroll): enroll — or
 		// re-enroll, which the startup path can't do while old credentials
 		// exist — and swap the tunnel live, no restart.
-		enrollNow = func(rctx context.Context, code string) error {
+		enrollWith := func(rctx context.Context, code, verifier string) error {
 			mesh.mu.Lock()
 			if mesh.enrolling {
 				mesh.mu.Unlock()
@@ -600,9 +601,10 @@ func run() error {
 			defer conn.Close()
 			ectx, cancel := context.WithTimeout(rctx, 30*time.Second)
 			defer cancel()
-			// Codes pasted into the API (desktop app, `--claim-code`) come
-			// from the claim page, which binds no PKCE challenge to them.
-			creds, err := enroll.Enroll(ectx, tunnelv1.NewTunnelServiceClient(conn), identity, code, "", capabilitySnapshot(hw), cfg.DataDir)
+			// Codes pasted into the API (desktop app, `--claim-code`) carry
+			// no PKCE challenge and come with an empty verifier; a browser
+			// sign-in's code is bound to the verifier this daemon made.
+			creds, err := enroll.Enroll(ectx, tunnelv1.NewTunnelServiceClient(conn), identity, code, verifier, capabilitySnapshot(hw), cfg.DataDir)
 			if err != nil {
 				return err
 			}
@@ -619,6 +621,10 @@ func run() error {
 			hub.Publish("state_change", map[string]string{"state": gov.State().String()})
 			return nil
 		}
+		enrollNow = func(rctx context.Context, code string) error { return enrollWith(rctx, code, "") }
+		be := &enroll.BrowserEnroller{ConnectURL: cfg.Enroll.ConnectURL, Enroll: enrollWith}
+		defer be.Close()
+		browserEnroll = be
 	}
 
 	// ---- local API ----
@@ -674,9 +680,10 @@ func run() error {
 			}
 			return ledgerEarningsFrom(st), true
 		},
-		Enroll:      enrollNow,
-		Assign:      asg,
-		MeshManaged: meshManaged.Load,
+		Enroll:        enrollNow,
+		BrowserEnroll: browserEnroll,
+		Assign:        asg,
+		MeshManaged:   meshManaged.Load,
 		SetMeshManaged: func(on bool) {
 			meshManaged.Store(on)
 			log.Info("mesh-managed models switched", "on", on)

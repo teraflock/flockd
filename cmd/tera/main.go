@@ -403,8 +403,10 @@ func cmdLogin() *cobra.Command {
 		Short: "Connect this node to your account with a claim code from the console",
 		Long: `Connect this node to your Teraflock account.
 
-With no flags, tera login sends you to the console for a single-use claim
-code (` + consoleConnectURL + `) and asks you to paste it.
+With no flags, tera login opens the console (` + consoleConnectURL + `)
+in your browser; sign in, press "Connect this computer", and the node
+joins the mesh. Over SSH or in a script it asks you to paste a claim code
+from that page instead.
 
   tera login --claim-code <code>     use a code you already have (no prompt)
   tera login --url '<invite link>'   open an invite link and receive the code
@@ -436,9 +438,26 @@ code (` + consoleConnectURL + `) and asks you to paste it.
 			// dead end.
 			if claimCode == "" && !cmd.Flags().Changed("url") {
 				in := cmd.InOrStdin()
+				// At a terminal on this machine, sign in through the
+				// browser: no code to copy. Over SSH, or piped, the
+				// browser that signs in cannot reach this machine's
+				// loopback, so the code comes back by paste instead.
+				if stdinIsTerminal(in) && !remoteSession(os.Getenv) {
+					done, err := browserLogin(cmd.Context(), cmd.OutOrStdout())
+					if err != nil {
+						return err
+					}
+					if done.enrolled {
+						return nil
+					}
+					claimCode, verifier = done.claimCode, done.verifier
+				}
+			}
+			if claimCode == "" && !cmd.Flags().Changed("url") {
+				in := cmd.InOrStdin()
 				open := browser.Open
-				if !stdinIsTerminal(in) {
-					open = nil // scripted or piped: print the address, open nothing
+				if !stdinIsTerminal(in) || remoteSession(os.Getenv) {
+					open = nil // scripted, piped or remote: print the address, open nothing
 				}
 				code, err := promptClaimCode(in, cmd.OutOrStdout(), open)
 				if err != nil {

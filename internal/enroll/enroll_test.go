@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,26 +198,111 @@ func TestLoginFlowOnURLFiresBeforeCallback(t *testing.T) {
 	}
 }
 
-func TestLoginFlowRejectsStateMismatch(t *testing.T) {
-	f := &LoginFlow{
-		LoginURL: "https://teraflock.dev/claim",
-		OpenBrowser: func(u string) error {
-			go func() {
-				parsed := mustParse(t, u)
-				redirect := parsed.Query().Get("redirect_uri")
-				time.Sleep(20 * time.Millisecond)
-				resp, err := http.Get(redirect + "?claim_code=cc&state=wrong")
-				if err == nil {
-					_ = resp.Body.Close()
-				}
-			}()
-			return nil
-		},
+// A callback with the wrong state is refused and changes nothing: any
+// local page can reach the loopback port, so a stray or hostile request
+// must not end the sign-in the person is in the middle of.
+func TestLoginFlowIgnoresStateMismatch(t *testing.T) {
+	f := &LoginFlow{LoginURL: "https://teraflock.dev/claim"}
+	p, err := f.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, _, err := f.Run(ctx); err == nil {
-		t.Fatal("state mismatch must fail the flow")
+	defer p.Close()
+	parsed := mustParse(t, p.URL)
+	redirect := parsed.Query().Get("redirect_uri")
+	state := parsed.Query().Get("state")
+
+	resp, err := http.Get(redirect + "?claim_code=evil&state=wrong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("wrong state = %d, want 400", resp.StatusCode)
+	}
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	if _, err := p.Wait(short); err == nil {
+		t.Fatal("a wrong-state callback finished the flow")
+	}
+	cancel()
+
+	resp, err = http.Post(redirect+"?claim_code=cc&state="+state, "text/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST = %d, want 405", resp.StatusCode)
+	}
+
+	resp, err = http.Get(redirect + "?claim_code=cc-good&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	ctx, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	res, err := p.Wait(ctx)
+	if err != nil || res.ClaimCode != "cc-good" {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+}
+
+// Redeem runs before the browser is answered, once, and its outcome is
+// what the page and the flow report.
+func TestLoginFlowRedeem(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fail    error
+		status  int
+		contain string
+	}{
+		{"ok", nil, http.StatusOK, "This computer is connected"},
+		{"refused", errors.New("claim code <b>refused</b>"), http.StatusBadGateway, "claim code &lt;b&gt;refused&lt;/b&gt;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			f := &LoginFlow{
+				LoginURL: "https://teraflock.dev/connect",
+				Done:     "the Teraflock app",
+				Redeem: func(_ context.Context, r Result) error {
+					calls++
+					if r.ClaimCode != "cc-1" || r.Verifier == "" {
+						t.Errorf("redeem got %+v", r)
+					}
+					return tc.fail
+				},
+			}
+			p, err := f.Start(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			parsed := mustParse(t, p.URL)
+			cb := parsed.Query().Get("redirect_uri") + "?claim_code=cc-1&state=" + parsed.Query().Get("state")
+			resp, err := http.Get(cb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.status || !strings.Contains(string(body), tc.contain) {
+				t.Fatalf("status %d body %s", resp.StatusCode, body)
+			}
+			_, err = p.Wait(context.Background())
+			if (err != nil) != (tc.fail != nil) {
+				t.Fatalf("wait err = %v", err)
+			}
+			// A reload of the callback does not redeem again.
+			resp, err = http.Get(cb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if calls != 1 {
+				t.Fatalf("redeem ran %d times", calls)
+			}
+		})
 	}
 }
 

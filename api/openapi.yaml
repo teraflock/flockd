@@ -316,6 +316,50 @@ paths:
         "501": { $ref: "#/components/responses/Unsupported" }
         "502": { $ref: "#/components/responses/Upstream" }
 
+  /api/v1/enroll/browser:
+    get:
+      tags: [management]
+      operationId: getBrowserEnroll
+      summary: The browser sign-in in progress, if any
+      responses:
+        "200":
+          description: Current state of the browser sign-in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BrowserEnroll" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "501": { $ref: "#/components/responses/Unsupported" }
+    post:
+      tags: [management]
+      operationId: startBrowserEnroll
+      summary: Start a browser sign-in that enrolls this node
+      description: >
+        The daemon opens a loopback listener and answers with the console
+        URL to open in a browser on this machine. Once the signed-in
+        operator confirms there, the console sends the browser back to the
+        listener with a single-use claim code bound (PKCE) to this daemon,
+        and the daemon enrolls itself live: nobody copies a code. Poll GET
+        (or /api/v1/status `enrolled`) for the outcome. Calling it again
+        while a sign-in is waiting returns the same URL.
+      responses:
+        "200":
+          description: Waiting for the browser; open `url`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BrowserEnroll" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: A claim code is being redeemed right now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: The loopback listener could not be opened.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501": { $ref: "#/components/responses/Unsupported" }
+
   /api/v1/activity:
     get:
       tags: [management]
@@ -1923,6 +1967,28 @@ components:
         ok: { type: boolean }
         node_id: { type: string }
         cert_expires_at: { type: string, format: date-time }
+
+    BrowserEnroll:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [idle, waiting, enrolling, enrolled, failed]
+          description: >-
+            idle: nothing started, or the last sign-in ran out of time.
+            waiting: open `url`. enrolling: the code came back and is being
+            redeemed. enrolled: done. failed: see `error`.
+        url:
+          type: string
+          description: The console page to open in a browser. Present while waiting.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the waiting sign-in gives up. Present while waiting.
+        error:
+          type: string
+          description: Why the last sign-in failed or ran out.
 
     # ---- typed decisions (POST /v1/systemone) ----
 

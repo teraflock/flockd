@@ -1,14 +1,23 @@
 package localapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/teraflock/flockd/internal/enroll"
 	"github.com/teraflock/flockd/internal/localapi/gen"
 )
+
+// BrowserEnroller is the browser sign-in the daemon runs for a local
+// client (enroll.BrowserEnroller in production).
+type BrowserEnroller interface {
+	Start(ctx context.Context) (enroll.BrowserStatus, error)
+	Status() enroll.BrowserStatus
+}
 
 // ErrEnrollInProgress is returned by the Enroll dep while another enrollment
 // is running; the handler maps it to 409.
@@ -63,4 +72,52 @@ func (s *Server) EnrollNode(w http.ResponseWriter, r *http.Request) {
 		resp.CertExpiresAt = m.CertExpiresAt
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func browserEnrollJSON(st enroll.BrowserStatus) gen.BrowserEnroll {
+	out := gen.BrowserEnroll{State: gen.BrowserEnrollState(st.State)}
+	if st.URL != "" {
+		out.Url = &st.URL
+	}
+	if !st.ExpiresAt.IsZero() {
+		out.ExpiresAt = &st.ExpiresAt
+	}
+	if st.Error != "" {
+		out.Error = &st.Error
+	}
+	return out
+}
+
+// GetBrowserEnroll implements gen.ServerInterface: the browser sign-in in
+// progress, if any.
+func (s *Server) GetBrowserEnroll(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.BrowserEnroll == nil {
+		writeOpenAIError(w, http.StatusNotImplemented, "invalid_request_error",
+			"enrollment is not available on this node (standalone mode)")
+		return
+	}
+	writeJSON(w, http.StatusOK, browserEnrollJSON(s.deps.BrowserEnroll.Status()))
+}
+
+// StartBrowserEnroll implements gen.ServerInterface: open the loopback
+// listener and answer with the console URL for the caller to open. The
+// daemon does not open a browser itself: it may be a service with no
+// desktop session, and the caller is the thing the person is looking at.
+func (s *Server) StartBrowserEnroll(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.BrowserEnroll == nil {
+		writeOpenAIError(w, http.StatusNotImplemented, "invalid_request_error",
+			"enrollment is not available on this node (standalone mode)")
+		return
+	}
+	// Not the request's context: the listener outlives this request.
+	st, err := s.deps.BrowserEnroll.Start(context.Background())
+	if err != nil {
+		if errors.Is(err, enroll.ErrBrowserBusy) {
+			writeOpenAIError(w, http.StatusConflict, "invalid_request_error", err.Error())
+			return
+		}
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, browserEnrollJSON(st))
 }

@@ -482,6 +482,25 @@ func (c *Client) Enroll(ctx context.Context, claimCode string) (gen.EnrollRespon
 	return value(c, nil, r.StatusCode(), r.Body, r.JSON200)
 }
 
+// StartBrowserEnroll is POST /api/v1/enroll/browser: the daemon opens its
+// loopback listener and returns the console URL to open.
+func (c *Client) StartBrowserEnroll(ctx context.Context) (gen.BrowserEnroll, error) {
+	r, err := c.Mgmt.StartBrowserEnrollWithResponse(ctx)
+	if err != nil {
+		return gen.BrowserEnroll{}, err
+	}
+	return value(c, nil, r.StatusCode(), r.Body, r.JSON200)
+}
+
+// BrowserEnroll is GET /api/v1/enroll/browser.
+func (c *Client) BrowserEnroll(ctx context.Context) (gen.BrowserEnroll, error) {
+	r, err := c.Mgmt.GetBrowserEnrollWithResponse(ctx)
+	if err != nil {
+		return gen.BrowserEnroll{}, err
+	}
+	return value(c, nil, r.StatusCode(), r.Body, r.JSON200)
+}
+
 // CheckUpdate is POST /api/v1/update/check.
 func (c *Client) CheckUpdate(ctx context.Context) (gen.Update, error) {
 	r, err := c.Mgmt.CheckUpdateWithResponse(ctx)

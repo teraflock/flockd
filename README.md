@@ -236,13 +236,12 @@ API instead need only `OPENAI_BASE_URL=http://127.0.0.1:7777/v1` (above).
 ## Joining the mesh
 
 The hosted mesh is live: a node dials out to `tunnel.teraflock.ai:443` over
-mTLS and serves requests that arrive at `api.teraflock.ai`. Onboarding runs
-in cohorts from the [waitlist](https://teraflock.ai); once you are
-invited:
+mTLS and serves requests that arrive at `api.teraflock.ai`. Any account at
+[app.teraflock.com](https://app.teraflock.com) can connect a machine:
 
 ```sh
-tera login                     # asks for a claim code from app.teraflock.com/connect
-tera login --claim-code CODE   # the same without the prompt (scripts, or the code on your invite page)
+tera login                     # opens app.teraflock.com/connect: sign in, press "Connect this computer"
+tera login --claim-code CODE   # no browser (SSH, scripts): the code that page shows
 tera up                        # install + start the service (launchd / systemd --user / Windows logon task)
 tera dashboard                 # watch it serve
 ```
@@ -254,8 +253,9 @@ needs a password (polkit), `tera up` still succeeds and prints the hint —
 run `sudo loginctl enable-linger $USER` once. `tera down` never disables
 lingering.
 
-`tera login` stores the claim code (plus, for the browser flow, the PKCE
-verifier that makes the code redeemable from this machine only); on first
+With the daemon running, `tera login` has it enroll on the spot. Otherwise
+it stores the claim code (plus, for the browser flow, the PKCE verifier
+that makes the code redeemable from this machine only) and on its next
 start the daemon exchanges it for a 30-day client certificate from the mesh CA (rotated automatically in
 its last 7 days) and then holds one outbound session to the coordinator.
 The defaults already point at the hosted coordinator, the published

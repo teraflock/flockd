@@ -67,6 +67,10 @@ type Deps struct {
 	// Enroll submits a claim code to the running daemon: enrollment plus
 	// tunnel (re)start. Nil (standalone) answers 501.
 	Enroll func(ctx context.Context, claimCode string) error
+	// BrowserEnroll runs the browser sign-in (POST /api/v1/enroll/browser):
+	// the daemon listens on loopback, the caller opens the URL. Nil
+	// (standalone) answers 501.
+	BrowserEnroll BrowserEnroller
 	// Earnings returns the operator account's ledger position as last
 	// pushed by the coordinator (docs#24); ok is false before the first
 	// snapshot. Nil = never enrolled anywhere that pushes one.

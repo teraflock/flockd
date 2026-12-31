@@ -14,6 +14,33 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// Defines values for BrowserEnrollState.
+const (
+	Enrolled  BrowserEnrollState = "enrolled"
+	Enrolling BrowserEnrollState = "enrolling"
+	Failed    BrowserEnrollState = "failed"
+	Idle      BrowserEnrollState = "idle"
+	Waiting   BrowserEnrollState = "waiting"
+)
+
+// Valid indicates whether the value is a known member of the BrowserEnrollState enum.
+func (e BrowserEnrollState) Valid() bool {
+	switch e {
+	case Enrolled:
+		return true
+	case Enrolling:
+		return true
+	case Failed:
+		return true
+	case Idle:
+		return true
+	case Waiting:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EarningsSource.
 const (
 	Estimated EarningsSource = "estimated"
@@ -279,6 +306,24 @@ type Assignment struct {
 	// State assigned | downloading | ready | cached | declined | failed | evicted. `cached` is a mesh-placed model that is on disk but unloaded (idle unload or memory pressure); the coordinator re-sends the assignment to load it when demand returns.
 	State string `json:"state"`
 }
+
+// BrowserEnroll defines model for BrowserEnroll.
+type BrowserEnroll struct {
+	// Error Why the last sign-in failed or ran out.
+	Error *string `json:"error,omitempty"`
+
+	// ExpiresAt When the waiting sign-in gives up. Present while waiting.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+
+	// State idle: nothing started, or the last sign-in ran out of time. waiting: open `url`. enrolling: the code came back and is being redeemed. enrolled: done. failed: see `error`.
+	State BrowserEnrollState `json:"state"`
+
+	// Url The console page to open in a browser. Present while waiting.
+	Url *string `json:"url,omitempty"`
+}
+
+// BrowserEnrollState idle: nothing started, or the last sign-in ran out of time. waiting: open `url`. enrolling: the code came back and is being redeemed. enrolled: done. failed: see `error`.
+type BrowserEnrollState string
 
 // CatalogEntry A catalog model merged with this node's local state.
 type CatalogEntry struct {
@@ -945,6 +990,12 @@ type ServerInterface interface {
 	// EnrollNode Enroll (or re-enroll) this node with the coordinator
 	// (POST /api/v1/enroll)
 	EnrollNode(w http.ResponseWriter, r *http.Request)
+	// GetBrowserEnroll The browser sign-in in progress, if any
+	// (GET /api/v1/enroll/browser)
+	GetBrowserEnroll(w http.ResponseWriter, r *http.Request)
+	// StartBrowserEnroll Start a browser sign-in that enrolls this node
+	// (POST /api/v1/enroll/browser)
+	StartBrowserEnroll(w http.ResponseWriter, r *http.Request)
 	// GetHealth Liveness probe
 	// (GET /api/v1/health)
 	GetHealth(w http.ResponseWriter, r *http.Request)
@@ -1067,6 +1118,34 @@ func (siw *ServerInterfaceWrapper) EnrollNode(w http.ResponseWriter, r *http.Req
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.EnrollNode(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetBrowserEnroll operation middleware
+func (siw *ServerInterfaceWrapper) GetBrowserEnroll(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetBrowserEnroll(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// StartBrowserEnroll operation middleware
+func (siw *ServerInterfaceWrapper) StartBrowserEnroll(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.StartBrowserEnroll(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1557,6 +1636,8 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/api/v1/limits", wrapper.UpdateLimits)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/logs", wrapper.GetLogs)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/enroll", wrapper.EnrollNode)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/enroll/browser", wrapper.GetBrowserEnroll)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/enroll/browser", wrapper.StartBrowserEnroll)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/activity", wrapper.GetActivity)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/requests", wrapper.GetRequests)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/update/check", wrapper.CheckUpdate)

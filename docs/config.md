@@ -204,8 +204,10 @@ insecure             = false    # dev only: plaintext gRPC to the coordinator
                                 # plaintext until mTLS termination lands)
 
 [enroll]
-login_url = "https://teraflock.ai/claim"   # the invite page; unused since `tera login` asks for a
-                                           # claim code (or takes an invite link with --url)
+login_url   = "https://teraflock.ai/claim"          # the invite page; only `tera login --url` opens it
+connect_url = "https://app.teraflock.com/connect"   # the console page a browser sign-in opens (desktop
+                                                    # app, plain `tera login`); it sends the browser back
+                                                    # to the daemon's loopback listener with a claim code
 ```
 
 ## Notes
