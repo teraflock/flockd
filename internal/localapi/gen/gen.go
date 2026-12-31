@@ -797,6 +797,9 @@ type ModelRow struct {
 	// State assigned | downloading | ready | missing. `assigned` is a coordinator placement queued behind other work (nothing on disk yet). `missing` means the index knows the model but its file is gone from disk (deleted outside the daemon); it no longer counts against the budget and loads re-download it.
 	State string `json:"state"`
 
+	// Tools The loaded instance serves tool calling and structured output and keeps the promise of every `tool_choice` (what the node reports to the mesh as `ModelState.tools`). Present (true) only while the model is loaded that way.
+	Tools *bool `json:"tools,omitempty"`
+
 	// Voices A speech model's voices (`voice` of `POST /v1/audio/speech`).
 	Voices *[]string `json:"voices,omitempty"`
 }

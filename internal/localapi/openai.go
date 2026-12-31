@@ -75,6 +75,12 @@ type oaMessage struct {
 	parts []rt.ContentPart
 	// problem is why the content cannot be served, reported as a 400.
 	problem string
+	// toolCalls is an assistant message's earlier calls and toolCallID a
+	// "tool" message's call id (tools.go); toolProblem is why the calls
+	// cannot be served.
+	toolCalls   []rt.ToolCall
+	toolCallID  string
+	toolProblem string
 }
 
 type oaChatRequest struct {
@@ -103,6 +109,15 @@ type oaChatRequest struct {
 	ChatTemplateKwargs *struct {
 		EnableThinking *bool `json:"enable_thinking"`
 	} `json:"chat_template_kwargs"`
+	// Tool calling and structured output, /v1/chat/completions only (see
+	// chatTools in tools.go). functions and function_call are OpenAI's
+	// legacy spelling, decoded to be refused.
+	Tools             json.RawMessage `json:"tools"`
+	ToolChoice        json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+	ResponseFormat    json.RawMessage `json:"response_format"`
+	Functions         json.RawMessage `json:"functions"`
+	FunctionCall      json.RawMessage `json:"function_call"`
 }
 
 // reasoningEffort reads the request's reasoning setting, the same four
@@ -198,6 +213,8 @@ func mapFinish(reason string) string {
 	switch reason {
 	case "length":
 		return "length"
+	case rt.FinishToolCalls:
+		return "tool_calls"
 	case "cancelled", "error":
 		return "stop" // OpenAI has no cancel finish; stream just ends
 	default:
@@ -285,8 +302,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Params: req.params(),
 	}
 	creq.Params.ReasoningEffort = effort
+	tools, format, problem := req.chatTools()
+	if problem == nil {
+		problem = checkToolMessages(req.Messages)
+	}
+	if problem != nil {
+		writeParamError(w, http.StatusBadRequest, problem.code, problem.param, problem.msg)
+		return
+	}
+	creq.Tools, creq.ResponseFormat = tools, format
 	for _, m := range req.Messages {
-		creq.Messages = append(creq.Messages, rt.Message{Role: m.Role, Content: m.Content, Parts: m.parts})
+		creq.Messages = append(creq.Messages, rt.Message{Role: m.Role, Content: m.Content, Parts: m.parts,
+			ToolCalls: m.toolCalls, ToolCallID: m.toolCallID})
 	}
 	s.serveGeneration(w, r, req, creq, "chat.completion")
 }
@@ -342,7 +369,7 @@ func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaCh
 
 	if !oa.Stream {
 		defer stream.Close()
-		text, reasoning, usage, finish, derr := rt.DrainAll(stream)
+		text, reasoning, calls, usage, finish, derr := drainAnswer(stream)
 		if derr != nil {
 			writeEngineError(w, derr)
 			return
@@ -361,6 +388,14 @@ func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaCh
 			msg := map[string]any{"role": "assistant", "content": text}
 			if reasoning != "" {
 				msg["reasoning_content"] = reasoning
+			}
+			if len(calls) > 0 {
+				// An answer that is only calls has null content, as
+				// OpenAI's has.
+				if text == "" {
+					msg["content"] = nil
+				}
+				msg["tool_calls"] = toolCallsOut(calls)
 			}
 			resp["choices"] = []map[string]any{{
 				"index":         0,
@@ -412,7 +447,7 @@ func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaCh
 			emit(map[string]any{"error": map[string]any{"message": chunk.Err, "type": "server_error"}})
 			break
 		}
-		if chunk.Delta != "" || chunk.Reasoning != "" {
+		if chunk.Delta != "" || chunk.Reasoning != "" || (chat && len(chunk.ToolCalls) > 0) {
 			var choice map[string]any
 			if chat {
 				delta := map[string]any{}
@@ -421,6 +456,12 @@ func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaCh
 				}
 				if chunk.Reasoning != "" {
 					delta["reasoning_content"] = chunk.Reasoning
+				}
+				// The pieces of the answer's calls, also the one a final
+				// chunk carries (the call the answer was cut off inside):
+				// it goes out here, before the chunk with finish_reason.
+				if len(chunk.ToolCalls) > 0 {
+					delta["tool_calls"] = toolDeltasOut(chunk.ToolCalls)
 				}
 				if !sentRole {
 					delta["role"] = "assistant"
@@ -536,6 +577,41 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		out.Data = append(out.Data, embedding{Object: "embedding", Index: i, Embedding: v})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// drainAnswer reads a generation to its end: the text, the reasoning and
+// the tool calls put back together. An error the runtime reports in the
+// stream keeps what it is (an input it refused stays a 400).
+func drainAnswer(ts rt.TokenStream) (text, reasoning string, calls []rt.ToolCall, usage rt.Usage, finish string, err error) {
+	var asm rt.ToolCallAssembler
+	var tb, rb strings.Builder
+	for {
+		c, rerr := ts.Recv()
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				err = rerr
+			}
+			break
+		}
+		tb.WriteString(c.Delta)
+		rb.WriteString(c.Reasoning)
+		asm.Add(c.ToolCalls)
+		if c.Usage != nil {
+			usage = *c.Usage
+		}
+		if c.FinishReason != "" {
+			finish = c.FinishReason
+		}
+		if c.Err != "" {
+			if c.InvalidInput {
+				err = &rt.InvalidInputError{Msg: c.Err}
+			} else {
+				err = errors.New(c.Err)
+			}
+			break
+		}
+	}
+	return tb.String(), rb.String(), asm.Calls(), usage, finish, err
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

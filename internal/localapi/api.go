@@ -268,6 +268,10 @@ func (s *Server) ListModels(w http.ResponseWriter, _ *http.Request) {
 			yes := true
 			row.ImageInput = &yes
 		}
+		if s.deps.Engine.ServesTools(row.Id) {
+			yes := true
+			row.Tools = &yes
+		}
 	}
 	rows := []gen.ModelRow{}
 	if s.deps.Models != nil {

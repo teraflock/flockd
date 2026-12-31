@@ -52,14 +52,18 @@ const (
 // so the 400 can name the message.
 func (m *oaMessage) UnmarshalJSON(b []byte) error {
 	var raw struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role       string          `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		ToolCalls  json.RawMessage `json:"tool_calls"`
+		ToolCallID string          `json:"tool_call_id"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
 	m.Role = raw.Role
 	m.Content, m.parts, m.problem = decodeContent(raw.Content)
+	m.toolCalls, m.toolProblem = decodeToolCalls(raw.ToolCalls)
+	m.toolCallID = raw.ToolCallID
 	return nil
 }
 

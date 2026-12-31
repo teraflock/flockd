@@ -362,6 +362,37 @@ through `/v1/completions` (raw prompt, no chat template), where llama.cpp
 does no reasoning parsing — challenge outputs are unchanged. The mock
 runtime emits reasoning when `MockRuntime.ReasoningTokens > 0`.
 
+**Tool calling and structured output** (flockd#82; contract in proto design
+note 2026-12-31-tool-calling-structured-output). `rt.CompletionRequest`
+carries `Tools` and `ResponseFormat`, `rt.Message` carries `ToolCalls` /
+`ToolCallID`, and an answer's calls come back as `rt.Chunk.ToolCalls`
+(`rt.ToolCallDelta`) ending in finish reason `tool_calls`. The tunnel maps
+them to and from `DispatchRequest.tools` / `.response_format` and
+`TokenChunk.tool_calls`, and declines a dispatch that uses them for a model
+whose instance does not report `rt.ServesTools` (`model-not-ready`, as for
+images). `ModelState.tools` is that report: a llama.cpp chat model whose
+template renders tool calls and has a call-opening token the adapter can
+forbid, and every mock chat model. What the adapter does per mode, and why
+the runtime's own `tool_choice` is not enough, is written at the top of
+`internal/runtime/llamacpp/tools.go`; `TestToolsLive` there runs every
+mode against a real llama-server (`FLOCKD_TOOLS_LIVE=http://127.0.0.1:<port>`).
+Things to know:
+
+- A forced choice streams each call whole, in one delta, when its JSON
+  closes; the chunks before it carry a token count and no text.
+- A schema llama-server cannot compile comes back as
+  `rt.InvalidInputError` whose message starts `JSON schema error` (the
+  runtime's own wording varies by template; the adapter cuts it to that
+  start). `TokenChunk` has no `invalid_input` flag: the control plane
+  recognises the error by that prefix.
+- The local API validates what the gateway validates
+  (`internal/localapi/tools.go`), plus one rule of its own: the arguments
+  of a call in the conversation must be a JSON object, because the
+  template reads them as one and llama-server answers anything else with
+  a 500.
+- The mock's tool behaviour (markers `[tool]` / `[tools]`) is in
+  `internal/runtime/mock_tools.go` and in the README.
+
 ## Local API auth
 
 Bearer parsing tolerates surrounding whitespace and a case-insensitive

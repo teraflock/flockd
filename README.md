@@ -122,6 +122,68 @@ for await (const chunk of stream) {
 
 `/v1/completions` and `/v1/embeddings` work too.
 
+### Tool calling and structured output
+
+`/v1/chat/completions` takes OpenAI's `tools`, `tool_choice` (`"auto"`,
+`"none"`, `"required"`, or `{"type":"function","function":{"name":...}}`),
+`parallel_tool_calls` and `response_format` (`json_object`, `json_schema`),
+with the mesh gateway's rules and limits, and answers with OpenAI's
+`tool_calls` and `finish_reason: "tool_calls"`, streamed or not:
+
+```python
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}}]
+first = client.chat.completions.create(
+    model="mock-8b-instruct", tools=tools, tool_choice="required",
+    messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+)
+call = first.choices[0].message.tool_calls[0]   # .id, .function.name, .function.arguments
+```
+
+What each choice promises, and what the node does to keep it on llama.cpp
+(the runtime alone does not: see `internal/runtime/llamacpp/tools.go`):
+
+| `tool_choice` | The answer | How |
+|---|---|---|
+| `"auto"` (default with tools) | text, calls, or both | llama-server's own `tools`; arguments stream in fragments |
+| `"required"` | at least one call | the answer is held to a JSON schema built from the definitions and converted to calls; each call arrives whole, in one delta |
+| a named function | exactly one call, to it | the same, with only that function allowed |
+| `"none"` | text, no call, no tool markup | the definitions stay in the prompt and the template's call-opening token is forbidden |
+| `parallel_tool_calls: false` | at most one call | the runtime's switch; a second call the model makes anyway is left out |
+
+A forced choice always calls, with arguments that match the function's
+`parameters`, `strict` or not. An answer cut off by `max_tokens` inside a
+call ends with `finish_reason: "length"` and the partial call. Ids are
+opaque and differ between runs. `response_format` constrains `content`
+only (reasoning is never constrained) and cannot be combined with `tools`.
+A schema may not use `not`, `patternProperties` or a remote `$ref` (400
+`unsupported_schema`); one the runtime cannot compile is a 400 whose
+message starts `JSON schema error`. The full list of rules and error codes
+is in `api/openapi.yaml` under `/v1/chat/completions`.
+
+A model serves all of this when its row in `GET /api/v1/models` has
+`tools: true`, which is also what the node reports to the mesh
+(`ModelState.tools`): a chat model whose template renders tool calls and
+has a known call-opening token (`<tool_call>` for the Qwen family, checked
+on real models; `[TOOL_CALLS]` for Mistral, listed but not yet checked on
+one), looked up in the model's own vocabulary at load. Other chat models are still served locally, with one difference:
+under `"none"` the definitions are left out of the prompt and earlier
+calls in the conversation are written as prose.
+
+The **mock runtime** answers deterministically, so the whole path can be
+tested without a model: under `"auto"` it calls the first function when
+the last user message contains `[tool]`, every function when it contains
+`[tools]` (one with `parallel_tool_calls: false`), and answers in text
+otherwise and after a tool result; `"required"` and a named choice always
+call; `"none"` never does. Arguments are the smallest value the
+parameters schema allows, each call streams as two deltas, and ids follow
+the request's `seed`. `json_object` returns `{"mock": "..."}` and
+`json_schema` the smallest value the schema allows; a schema with an
+unknown `type` or a remote `$ref` is refused with `JSON schema error ...`
+as llama-server refuses it.
+
 ### Speech and images
 
 Two more OpenAI endpoints answer with a file instead of text: text to
