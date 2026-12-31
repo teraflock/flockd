@@ -439,6 +439,19 @@ func (e *Engine) TakesImages(model string) bool {
 	return ok && rt.TakesImages(m.Instance)
 }
 
+// ServesTools reports whether the loaded instance of model serves tool
+// calling and structured output ("" = the default model). False when it
+// is not loaded.
+func (e *Engine) ServesTools(model string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if model == "" {
+		model = e.defaultID
+	}
+	m, ok := e.models[model]
+	return ok && rt.ServesTools(m.Instance)
+}
+
 func (e *Engine) acquire(model string) (*ModelEntry, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()

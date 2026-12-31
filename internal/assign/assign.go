@@ -648,7 +648,7 @@ func (s *Service) ModelStates() []*typesv1.ModelState {
 		for _, m := range s.Eng.Models() {
 			loaded[m.Spec.ID] = true
 			out = append(out, &typesv1.ModelState{ModelId: m.Spec.ID, State: StateReady, Origin: s.Origin(m.Spec.ID),
-				ImageInput: rt.TakesImages(m.Instance)})
+				ImageInput: rt.TakesImages(m.Instance), Tools: rt.ServesTools(m.Instance)})
 		}
 	}
 	if s.Mgr != nil {
@@ -662,13 +662,15 @@ func (s *Service) ModelStates() []*typesv1.ModelState {
 }
 
 // readyState is the report for a model that is loaded and serving,
-// with whether its instance takes image input: the coordinator sends a
-// request that carries an image only to a node that says so (proto
-// design note 2026-11-29).
+// with whether its instance takes image input and whether it serves tool
+// calling and structured output: the coordinator sends a request that
+// carries an image, tools or a response format only to a node that says
+// so (proto design notes 2026-11-29 and 2026-12-31).
 func (s *Service) readyState(id string) *typesv1.ModelState {
 	st := &typesv1.ModelState{ModelId: id, State: StateReady}
 	if s.Eng != nil {
 		st.ImageInput = s.Eng.TakesImages(id)
+		st.Tools = s.Eng.ServesTools(id)
 	}
 	return st
 }

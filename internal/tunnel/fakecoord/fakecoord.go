@@ -403,6 +403,10 @@ type DispatchOpts struct {
 	Input    []string
 	Params   *typesv1.GenerationParams
 	Deadline time.Time
+	// Tools and ResponseFormat are a chat request's tool definitions and
+	// structured-output constraint.
+	Tools          *typesv1.ChatTools
+	ResponseFormat *typesv1.ResponseFormat
 	// CorruptSignature sends an invalid signature (adversarial tests).
 	CorruptSignature bool
 }
@@ -435,6 +439,8 @@ func (c *Coordinator) Dispatch(opts DispatchOpts) (string, <-chan *tunnelv1.Disp
 		Messages:       opts.Messages,
 		Prompt:         opts.Prompt,
 		EmbeddingInput: opts.Input,
+		Tools:          opts.Tools,
+		ResponseFormat: opts.ResponseFormat,
 	}
 	if !opts.Deadline.IsZero() {
 		d.Deadline = timestamppb.New(opts.Deadline)

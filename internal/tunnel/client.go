@@ -534,6 +534,14 @@ func (c *Client) handleDispatch(ctx context.Context, ss *sessionStream, d *tunne
 		c.reject(ss, id, RejectModelNotReady)
 		return
 	}
+	// The same for tools and a response format: they are sent only where
+	// the node reported ModelState.tools for the model, so an instance
+	// that does not serve them is one that was swapped since. It is never
+	// answered in prose with the tools dropped.
+	if ts, ok := c.o.Engine.(ToolServer); ok && carriesTools(d) && !ts.ServesTools(d.GetModelId()) {
+		c.reject(ss, id, RejectModelNotReady)
+		return
+	}
 	c.mu.Lock()
 	draining := c.draining
 	over := false
@@ -636,6 +644,7 @@ func (c *Client) runDispatch(ctx context.Context, ss *sessionStream, d *tunnelv1
 			Done:         chunk.Done,
 			FinishReason: finishToProto(chunk.FinishReason),
 			Error:        chunk.Err,
+			ToolCalls:    toolCallsToProto(chunk.ToolCalls),
 		}
 		// The final count on the done chunk; before that, the count so
 		// far when the runtime gives one, so the coordinator can close
@@ -796,6 +805,8 @@ func toRuntimeRequest(d *tunnelv1.DispatchRequest) rt.CompletionRequest {
 		for _, m := range d.GetMessages() {
 			req.Messages = append(req.Messages, messageFromProto(m))
 		}
+		req.Tools = toolsFromProto(d.GetTools())
+		req.ResponseFormat = responseFormatFromProto(d.GetResponseFormat())
 	}
 	return req
 }
@@ -804,7 +815,10 @@ func toRuntimeRequest(d *tunnelv1.DispatchRequest) rt.CompletionRequest {
 // content; one that carries an image keeps its parts in order (proto
 // design note 2026-11-29), and content stays the joined text.
 func messageFromProto(m *typesv1.ChatMessage) rt.Message {
-	out := rt.Message{Role: m.GetRole(), Content: m.GetContent()}
+	out := rt.Message{Role: m.GetRole(), Content: m.GetContent(), ToolCallID: m.GetToolCallId()}
+	for _, c := range m.GetToolCalls() {
+		out.ToolCalls = append(out.ToolCalls, rt.ToolCall{ID: c.GetId(), Name: c.GetName(), ArgumentsJSON: c.GetArgumentsJson()})
+	}
 	for _, p := range m.GetParts() {
 		if img := p.GetImage(); img != nil {
 			out.Parts = append(out.Parts, rt.ContentPart{Image: &rt.Image{Data: img.GetData(), MIME: img.GetMime()}})
@@ -861,6 +875,8 @@ func finishToProto(s string) typesv1.FinishReason {
 		return typesv1.FinishReason_FINISH_REASON_STOP
 	case "length":
 		return typesv1.FinishReason_FINISH_REASON_LENGTH
+	case rt.FinishToolCalls:
+		return typesv1.FinishReason_FINISH_REASON_TOOL_CALLS
 	case "cancelled":
 		return typesv1.FinishReason_FINISH_REASON_CANCELLED
 	case "error":
