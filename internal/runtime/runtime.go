@@ -200,6 +200,12 @@ type Message struct {
 	Role    string        `json:"role"`
 	Content string        `json:"content"`
 	Parts   []ContentPart `json:"-"`
+	// ToolCalls is set on an assistant message that called tools, as the
+	// caller sends it back with the conversation; Content may be empty
+	// beside it. ToolCallID is set on a role "tool" message: the call this
+	// is the result of (tools.go).
+	ToolCalls  []ToolCall `json:"-"`
+	ToolCallID string     `json:"-"`
 }
 
 // ContentPart is one piece of a message that carries an image: text, or
@@ -276,7 +282,11 @@ type CompletionRequest struct {
 	// every default already resolved by whoever built the request.
 	Speech *SpeechRequest
 	Image  *ImageRequest
-	Params GenerationParams
+	// Tools and ResponseFormat are the KindChat tool definitions and the
+	// structured-output constraint (tools.go); nil = none.
+	Tools          *Tools
+	ResponseFormat *ResponseFormat
+	Params         GenerationParams
 	// Origin says who asked, for the live activity view only: "local"
 	// (the local API; also what "" means), "mesh" (a coordinator
 	// dispatch) or "challenge" (a fingerprint probe). The runtime
@@ -302,7 +312,11 @@ type Chunk struct {
 	Reasoning    string
 	TokenCount   int
 	Done         bool
-	FinishReason string // "stop", "length", "cancelled", "error"
+	FinishReason string // "stop", "length", "tool_calls", "cancelled", "error"
+	// ToolCalls is the pieces of the answer's tool calls this chunk
+	// carries (tools.go). The Done chunk may carry some too: the call an
+	// answer was cut off inside.
+	ToolCalls []ToolCallDelta
 	// Usage is the final count, on the Done chunk.
 	Usage *Usage
 	// Running is the count so far, on a chunk that is not Done, when the

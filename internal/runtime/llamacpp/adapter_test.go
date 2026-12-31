@@ -519,7 +519,7 @@ func TestParseSSEErrorEventIsAnError(t *testing.T) {
 	} {
 		ch := make(chan rt.Chunk, 8)
 		resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
-		parseSSE(context.Background(), resp, ch)
+		parseSSE(context.Background(), resp, ch, nil)
 		close(ch)
 		var last rt.Chunk
 		for c := range ch {
@@ -535,7 +535,7 @@ func TestParseSSEErrorEventIsAnError(t *testing.T) {
 func TestParseSSEWithoutErrorStops(t *testing.T) {
 	body := "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 	ch := make(chan rt.Chunk, 8)
-	parseSSE(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(body))}, ch)
+	parseSSE(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(body))}, ch, nil)
 	close(ch)
 	var text string
 	var last rt.Chunk

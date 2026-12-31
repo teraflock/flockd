@@ -230,6 +230,13 @@ func (a *Adapter) start(ctx context.Context, bin, buildID string, m rt.ModelSpec
 		return inst, nil
 	}
 	inst.vision = probeVision(ctx, url, m.MmprojPath != "", a.logger())
+	if inst.chat() {
+		// Asked now, so the model's first report to the mesh already says
+		// whether it serves tools (ModelState.tools).
+		sup := inst.toolSupport(ctx)
+		a.logger().Info("model tool support", "model", m.ID, "serves_tools", inst.ServesTools(),
+			"call_opener", sup.opener, "template_renders_calls", sup.rendersToolCalls())
+	}
 	return inst, nil
 }
 
@@ -464,6 +471,11 @@ type instance struct {
 	// vision: the instance was started with its projector and takes
 	// image input (probeVision).
 	vision bool
+	// tool is what the model's template can do with tool calls, asked of
+	// the runtime once (toolSupport in tools.go).
+	toolMu     sync.Mutex
+	toolProbed bool
+	tool       toolSupport
 
 	// stopping is closed by Shutdown, once. A speech request is many
 	// requests to the server, one after another: it must not start its
@@ -507,6 +519,10 @@ func (i *instance) Complete(ctx context.Context, req rt.CompletionRequest) (rt.T
 type oaMessage struct {
 	Role    string `json:"role"`
 	Content any    `json:"content"`
+	// An assistant message's earlier calls and a tool message's call id
+	// (tools.go); absent from every other message.
+	ToolCalls  []oaToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string       `json:"tool_call_id,omitempty"`
 }
 
 type oaContentPart struct {
@@ -526,25 +542,42 @@ type oaImageURL struct {
 func oaMessages(msgs []rt.Message) []oaMessage {
 	out := make([]oaMessage, len(msgs))
 	for n, m := range msgs {
-		if len(m.Parts) == 0 {
-			out[n] = oaMessage{Role: m.Role, Content: m.Content}
-			continue
-		}
-		parts := make([]oaContentPart, 0, len(m.Parts))
-		for _, p := range m.Parts {
-			if p.Image == nil {
-				parts = append(parts, oaContentPart{Type: "text", Text: p.Text})
-				continue
+		out[n] = oaMessage{Role: m.Role, Content: oaContent(m), ToolCallID: m.ToolCallID}
+		for _, c := range m.ToolCalls {
+			args, err := argumentsObject(c.ArgumentsJSON)
+			if err != nil {
+				args = json.RawMessage(c.ArgumentsJSON) // refused before this by checkToolHistory
 			}
-			// A transparent PNG is drawn onto white first (alpha.go).
-			data, mime := opaqueImage(p.Image)
-			parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &oaImageURL{
-				URL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
-			}})
+			out[n].ToolCalls = append(out[n].ToolCalls, oaToolCall{ID: c.ID, Type: "function",
+				Function: oaCallFunction{Name: c.Name, Arguments: string(args)}})
 		}
-		out[n] = oaMessage{Role: m.Role, Content: parts}
 	}
 	return out
+}
+
+// oaContent is a message's content on the wire: its text, the list of
+// parts when it carries an image, or null for an assistant message that
+// only called tools (as clients send it, not "").
+func oaContent(m rt.Message) any {
+	if len(m.Parts) == 0 {
+		if m.Content == "" && len(m.ToolCalls) > 0 {
+			return nil
+		}
+		return m.Content
+	}
+	parts := make([]oaContentPart, 0, len(m.Parts))
+	for _, p := range m.Parts {
+		if p.Image == nil {
+			parts = append(parts, oaContentPart{Type: "text", Text: p.Text})
+			continue
+		}
+		// A transparent PNG is drawn onto white first (alpha.go).
+		data, mime := opaqueImage(p.Image)
+		parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &oaImageURL{
+			URL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		}})
+	}
+	return parts
 }
 
 type oaChatRequest struct {
@@ -569,6 +602,14 @@ type oaChatRequest struct {
 	TimingsPerToken bool `json:"timings_per_token,omitempty"`
 	// Arguments for the model's chat template (see templateKwargs).
 	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+	// Tool calling and structured output, as planTools serves each mode
+	// (tools.go). LogitBias is llama-server's list form, [[token id,
+	// false]]: the token is never sampled.
+	Tools             []oaTool          `json:"tools,omitempty"`
+	ToolChoice        string            `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat    *oaResponseFormat `json:"response_format,omitempty"`
+	LogitBias         [][2]any          `json:"logit_bias,omitempty"`
 }
 
 // templateKwargs is the chat-template arguments for a reasoning effort.
@@ -602,8 +643,9 @@ type oaStreamOpt struct {
 type oaStreamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content"`
+			ToolCalls        []oaToolCallDelta `json:"tool_calls"`
 		} `json:"delta"`
 		Text         string  `json:"text"` // /v1/completions stream
 		FinishReason *string `json:"finish_reason"`
@@ -661,25 +703,39 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		body.Messages = oaMessages(req.Messages)
 		body.ChatTemplateKwargs = templateKwargs(req.Params.ReasoningEffort)
 	}
+	// Tools and structured output are chat's; a completion has neither.
+	var shaper *toolShaper
+	if req.Kind == rt.KindChat {
+		var err error
+		if shaper, err = i.planTools(ctx, req, &body); err != nil {
+			return nil, err
+		}
+	}
 
 	genCtx, cancel := context.WithCancel(ctx)
 	resp, err := i.postStream(genCtx, path, body)
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, chatInputError(err, shaper)
 	}
 
 	ch := make(chan rt.Chunk, 16)
 	go func() {
 		defer close(ch)
 		defer resp.Body.Close()
-		parseSSE(genCtx, resp, ch)
+		parseSSE(genCtx, resp, ch, shaper)
 	}()
 	return rt.NewChanStream(ch, cancel), nil
 }
 
 // parseSSE reads llama-server's OpenAI-style SSE stream into Chunks.
-func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
+// shaper (nil for a request without tools) turns what the runtime sends
+// into the answer the request's tool choice promises, and ends the stream
+// in an error when the runtime's answer would break it (tools.go).
+func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk, shaper *toolShaper) {
+	fail := func(err error) {
+		send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: "llamacpp: " + err.Error()})
+	}
 	var usage *rt.Usage
 	finish := ""
 	sc := bufio.NewScanner(resp.Body)
@@ -705,7 +761,13 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 		// request with "Compute error." and the node returned "" with
 		// finish_reason stop (2026-12-28).
 		if len(c.Error) > 0 && string(c.Error) != "null" {
-			send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: "llamacpp: " + streamErrorMessage(c.Error)})
+			msg := streamErrorMessage(c.Error)
+			if schemaMsg, ok := schemaErrorMessage(msg, shaper); ok {
+				// The request's own fault (chatInputError), told late.
+				send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: schemaMsg, InvalidInput: true})
+				return
+			}
+			send(ctx, ch, rt.Chunk{Done: true, FinishReason: "error", Err: "llamacpp: " + msg})
 			return
 		}
 		if c.Usage != nil {
@@ -720,11 +782,24 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 			if delta == "" {
 				delta = choice.Text
 			}
-			// Content and reasoning are both relayed (see the
+			// Content, reasoning and tool calls are all relayed (see the
 			// --reasoning-format note in Load): one chunk per SSE delta,
-			// one token each, whichever field(s) it carries.
-			if delta != "" || choice.Delta.ReasoningContent != "" {
-				if !send(ctx, ch, rt.Chunk{Delta: delta, Reasoning: choice.Delta.ReasoningContent, TokenCount: 1, Running: running}) {
+			// one token each, whichever field(s) it carries. Under a
+			// forced tool choice the content is the calls as JSON: the
+			// chunk still goes out, with its token and the running count,
+			// and carries the calls that text completed (often none).
+			if delta != "" || choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0 {
+				text, calls, err := shaper.content(delta)
+				if err == nil {
+					var native []rt.ToolCallDelta
+					native, err = shaper.native(choice.Delta.ToolCalls)
+					calls = append(calls, native...)
+				}
+				if err != nil {
+					fail(err)
+					return
+				}
+				if !send(ctx, ch, rt.Chunk{Delta: text, Reasoning: choice.Delta.ReasoningContent, ToolCalls: calls, TokenCount: 1, Running: running}) {
 					return
 				}
 			}
@@ -742,7 +817,12 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk) {
 	} else if finish == "" {
 		finish = "stop"
 	}
-	send(ctx, ch, rt.Chunk{Done: true, FinishReason: finish, Usage: usage})
+	last, finish, err := shaper.finish(finish)
+	if err != nil {
+		fail(err)
+		return
+	}
+	send(ctx, ch, rt.Chunk{Done: true, FinishReason: finish, ToolCalls: last, Usage: usage})
 }
 
 func send(ctx context.Context, ch chan<- rt.Chunk, c rt.Chunk) bool {
