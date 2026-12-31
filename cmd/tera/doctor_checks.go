@@ -464,7 +464,7 @@ type stateReading struct {
 func readState(env *doctorEnv, st gen.Status) stateReading {
 	switch st.State {
 	case "serving":
-		return stateReading{doctorPass, "It is serving.", ""}
+		return stateReading{doctorPass, "It is ready: it accepts requests.", ""}
 	case "starting":
 		return stateReading{doctorWarn,
 			"It is still fetching or loading its default model, so it is not serving yet.",
@@ -487,7 +487,7 @@ func readState(env *doctorEnv, st gen.Status) stateReading {
 		return stateReading{doctorPass,
 			"It is paused because it is outside its serving schedule. Change the windows with " + env.cmd("limits --schedule <HH:MM-HH:MM>") + ", or serve at any time with " + env.cmd("limits --serve always") + ".", ""}
 	}
-	return stateReading{doctorPass, "Its state is " + st.State + ".", ""}
+	return stateReading{doctorPass, "Its state is " + stateLabel(st.State) + ".", ""}
 }
 
 // logHint says where the daemon's own log is, for a daemon that does not

@@ -355,7 +355,7 @@ func (t *mcpTools) nodeStatus(ctx context.Context, _ *mcp.CallToolRequest, _ str
 func statusSummary(st gen.Status) string {
 	switch st.State {
 	case "serving":
-		return fmt.Sprintf("Serving: %d model(s) loaded, %d request(s) in flight, %.1f tok/s over the last minute; default model %q.",
+		return fmt.Sprintf("Ready: accepting requests. %d model(s) loaded, %d request(s) in flight, %.1f tok/s over the last minute; default model %q.",
 			st.ModelsLoaded, st.Inflight, st.Stats.TokensPerSec1m, st.DefaultModel)
 	case "starting":
 		return fmt.Sprintf("Starting: the default model is still being downloaded or loaded; %d model(s) on the way. Chat works once it is ready.", 1)
@@ -372,7 +372,7 @@ func statusSummary(st gen.Status) string {
 	case "outside-schedule":
 		return "Not serving: outside the configured serving schedule (`tera limits --schedule`)."
 	}
-	return "State: " + st.State + "."
+	return "State: " + stateLabel(st.State) + "."
 }
 
 func (t *mcpTools) loadModel(ctx context.Context, _ *mcp.CallToolRequest, in modelIDIn) (*mcp.CallToolResult, okOut, error) {

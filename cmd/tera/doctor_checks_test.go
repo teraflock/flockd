@@ -394,7 +394,7 @@ func TestCheckDaemon(t *testing.T) {
 	}
 	runDoctorCases(t, checkDaemon, []doctorCase{
 		{name: "serving", want: doctorPass,
-			detail: []string{"flockd 1.2.0 answers on http://127.0.0.1:7777 and has been up for 3h02m.", "It is serving."}},
+			detail: []string{"flockd 1.2.0 answers on http://127.0.0.1:7777 and has been up for 3h02m.", "It is ready: it accepts requests."}},
 		{name: "idle", want: doctorPass, mutate: state("idle"), detail: []string{"It is idle"}},
 		{name: "long uptime reads in days", want: doctorPass,
 			mutate: func(_ *doctorEnv, d *stubDaemon) { d.status.UptimeSeconds = 102*3600 + 60 },
@@ -1138,7 +1138,7 @@ func TestDoctorAgainstTheLocalAPI(t *testing.T) {
 		byID[r.ID] = r
 	}
 	if d := byID["daemon"]; d.Status != doctorWarn || !strings.Contains(d.Detail, "flockd test (standalone) answers on "+srv.URL) ||
-		!strings.Contains(d.Detail, "It is serving.") {
+		!strings.Contains(d.Detail, "It is ready: it accepts requests.") {
 		t.Errorf("daemon = %+v", d)
 	}
 	if m := byID["models"]; m.Status != doctorPass || !strings.Contains(m.Detail, "1 model is loaded: "+clienttest.Model) {

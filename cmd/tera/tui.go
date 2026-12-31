@@ -480,9 +480,9 @@ func (m *dashModel) View() string {
 	}
 	st := m.status
 
-	stateStr := dashAmber.Render(strings.ToUpper(st.State))
+	stateStr := dashAmber.Render(strings.ToUpper(stateLabel(st.State)))
 	if st.State == "serving" {
-		stateStr = dashGreen.Render("SERVING")
+		stateStr = dashGreen.Render(strings.ToUpper(stateLabel(st.State)))
 	}
 	mode := ""
 	if st.Standalone {

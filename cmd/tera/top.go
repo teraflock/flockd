@@ -149,7 +149,7 @@ No request content is ever shown or kept.`,
 				}
 				state := ""
 				if st, err := cl.Status(ctx); err == nil {
-					state = styleDim.Render("· " + st.State)
+					state = styleDim.Render("· " + stateLabel(st.State))
 				}
 				var b strings.Builder
 				if redraw {

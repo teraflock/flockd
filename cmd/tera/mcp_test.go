@@ -154,7 +154,7 @@ func TestMCPNodeStatusAndListModels(t *testing.T) {
 	res, text := callTool(t, cs, "node_status", nil)
 	var st statusOut
 	structured(t, res, &st)
-	if res.IsError || st.State != "serving" || !st.Standalone || st.Version != "test" || !strings.HasPrefix(text, "Serving:") {
+	if res.IsError || st.State != "serving" || !st.Standalone || st.Version != "test" || !strings.HasPrefix(text, "Ready:") {
 		t.Fatalf("status = %+v / %q", st, text)
 	}
 	res, _ = callTool(t, cs, "list_models", nil)

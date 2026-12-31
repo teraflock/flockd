@@ -345,7 +345,7 @@ func cmdStatus() *cobra.Command {
 				stateStyle = styleOK
 			}
 			fmt.Println(styleTitle.Render("/// Teraflock node"), styleDim.Render(st.NodeId))
-			fmt.Printf("  state      %s\n", stateStyle.Render(st.State))
+			fmt.Printf("  state      %s\n", stateStyle.Render(stateLabel(st.State)))
 			fmt.Printf("  version    %s%s\n", st.Version, map[bool]string{true: " (standalone)", false: ""}[st.Standalone])
 			fmt.Printf("  uptime     %s\n", (time.Duration(st.UptimeSeconds) * time.Second).String())
 			fmt.Printf("  model      %s (%d loaded)\n", st.DefaultModel, st.ModelsLoaded)

@@ -82,7 +82,10 @@ export default function App() {
                 : "text-amber-400")
             }
           >
-            {status.data.state.toUpperCase()}
+            {/* The API says "serving" for a node that accepts requests;
+                people are shown "ready" (it is not a claim that work is
+                running right now). */}
+            {(status.data.state === "serving" ? "ready" : status.data.state).toUpperCase()}
             {status.data.standalone && (
               <span className="text-slate-500"> · standalone</span>
             )}
