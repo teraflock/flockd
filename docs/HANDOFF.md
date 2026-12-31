@@ -383,8 +383,12 @@ Things to know:
 - A schema llama-server cannot compile comes back as
   `rt.InvalidInputError` whose message starts `JSON schema error` (the
   runtime's own wording varies by template; the adapter cuts it to that
-  start). `TokenChunk` has no `invalid_input` flag: the control plane
-  recognises the error by that prefix.
+  start). On the tunnel it ends the request with `FINISH_REASON_ERROR`
+  and `TokenChunk.invalid_request`, so the coordinator neither retries it
+  nor holds it against the node; on the local API it is a 400. The flag
+  goes with every `rt.InvalidInputError` of a chat request (also the tool
+  requests the gateway refuses before they reach a node), never with a
+  failure of the node or an answer that broke its mode.
 - The local API validates what the gateway validates
   (`internal/localapi/tools.go`), plus one rule of its own: the arguments
   of a call in the conversation must be a JSON object, because the

@@ -645,6 +645,8 @@ func (c *Client) runDispatch(ctx context.Context, ss *sessionStream, d *tunnelv1
 			FinishReason: finishToProto(chunk.FinishReason),
 			Error:        chunk.Err,
 			ToolCalls:    toolCallsToProto(chunk.ToolCalls),
+			// A refusal the runtime told only once the stream was open.
+			InvalidRequest: chunk.Err != "" && chunk.InvalidInput,
 		}
 		// The final count on the done chunk; before that, the count so
 		// far when the runtime gives one, so the coordinator can close
@@ -700,6 +702,13 @@ func (*Client) sendError(ss *sessionStream, d *tunnelv1.DispatchRequest, err err
 		Done:         true,
 		FinishReason: typesv1.FinishReason_FINISH_REASON_ERROR,
 		Error:        err.Error(),
+		// The request's own fault, the same on every node: a schema the
+		// runtime cannot compile (its "JSON schema error"), or a tool
+		// request no node could serve as sent. The coordinator does not
+		// retry it elsewhere or hold it against this node, and the
+		// customer gets 400 (proto design note 2026-12-31). Chat only:
+		// the other kinds report it in their own result messages.
+		InvalidRequest: rt.IsInvalidInput(err),
 	}
 	if errors.Is(err, context.Canceled) {
 		finish.FinishReason = typesv1.FinishReason_FINISH_REASON_CANCELLED

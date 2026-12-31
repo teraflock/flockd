@@ -21,6 +21,8 @@ type toolEngine struct {
 	imageEngine
 	serves bool
 	fail   error
+	// stream, when set, is what Complete answers with instead of the mock.
+	stream []rt.Chunk
 }
 
 func (e *toolEngine) ServesTools(string) bool { return e.serves }
@@ -28,6 +30,14 @@ func (e *toolEngine) ServesTools(string) bool { return e.serves }
 func (e *toolEngine) Complete(ctx context.Context, req rt.CompletionRequest) (rt.TokenStream, error) {
 	if e.fail != nil {
 		return nil, e.fail
+	}
+	if e.stream != nil {
+		ch := make(chan rt.Chunk, len(e.stream))
+		for _, c := range e.stream {
+			ch <- c
+		}
+		close(ch)
+		return rt.NewChanStream(ch, nil), nil
 	}
 	return e.imageEngine.Complete(ctx, req)
 }
@@ -233,40 +243,76 @@ func TestAToolDispatchIsDeclinedWithoutToolSupport(t *testing.T) {
 	collect(t, tokens, 5*time.Second)
 }
 
-// A schema the runtime cannot compile ends the request with the runtime's
-// "JSON schema error …" as the error, which the gateway answers with 400
-// (proto design note 2026-12-31).
-func TestASchemaErrorIsReportedAsTheRuntimeWroteIt(t *testing.T) {
+// A schema the runtime cannot compile ends the request with
+// FINISH_REASON_ERROR, invalid_request set and the runtime's message as
+// the error: the customer's mistake, which the coordinator neither retries
+// nor holds against the node (proto design note 2026-12-31).
+func TestASchemaErrorIsAnInvalidRequest(t *testing.T) {
 	h, _ := toolHarness(t, true)
+	for name, opts := range map[string]fakecoord.DispatchOpts{
+		"response schema": {ResponseFormat: &typesv1.ResponseFormat{Kind: typesv1.ResponseFormatKind_RESPONSE_FORMAT_KIND_JSON_SCHEMA, SchemaJson: `{"type":"banana"}`}},
+		"tool parameters": {Tools: &typesv1.ChatTools{Choice: typesv1.ToolChoiceMode_TOOL_CHOICE_MODE_REQUIRED,
+			Definitions: []*typesv1.ToolDefinition{{Name: "f", ParametersJson: `{"type":"banana"}`}}}},
+	} {
+		opts.ModelID, opts.Kind = "mock-8b", typesv1.RequestKind_REQUEST_KIND_CHAT
+		opts.Messages = []*typesv1.ChatMessage{{Role: "user", Content: "hi"}}
+		_, acks, tokens, err := h.coord.Dispatch(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted(t, acks)
+		_, done := collect(t, tokens, 5*time.Second)
+		if done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR || !done.GetInvalidRequest() ||
+			done.GetError() != "JSON schema error at #: unrecognized type banana" {
+			t.Errorf("%s: done = %v", name, done)
+		}
+	}
+}
+
+// The same refusal told after the stream opened keeps the flag.
+func TestASchemaErrorInTheStreamIsAnInvalidRequest(t *testing.T) {
+	h, eng := toolHarness(t, true)
+	eng.stream = []rt.Chunk{{Done: true, FinishReason: "error", Err: "JSON schema error at #: unrecognized type banana", InvalidInput: true}}
 	_, acks, tokens, err := h.coord.Dispatch(fakecoord.DispatchOpts{
 		ModelID: "mock-8b", Kind: typesv1.RequestKind_REQUEST_KIND_CHAT,
-		Messages:       []*typesv1.ChatMessage{{Role: "user", Content: "hi"}},
-		ResponseFormat: &typesv1.ResponseFormat{Kind: typesv1.ResponseFormatKind_RESPONSE_FORMAT_KIND_JSON_SCHEMA, SchemaJson: `{"type":"banana"}`},
+		Messages: []*typesv1.ChatMessage{{Role: "user", Content: "hi"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accepted(t, acks)
 	_, done := collect(t, tokens, 5*time.Second)
-	if done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR || done.GetError() != "JSON schema error at #: unrecognized type banana" {
+	if done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR || !done.GetInvalidRequest() || !strings.HasPrefix(done.GetError(), "JSON schema error") {
 		t.Fatalf("done = %v", done)
 	}
 }
 
-// A node failure stays a node failure.
-func TestAnotherToolErrorIsNotASchemaError(t *testing.T) {
+// A node failure stays a node failure, and an answer is never flagged.
+func TestOnlyARefusedRequestIsAnInvalidRequest(t *testing.T) {
 	h, eng := toolHarness(t, true)
-	eng.fail = errors.New("llamacpp: the model's answer was not the tool call the request requires")
-	_, acks, tokens, err := h.coord.Dispatch(fakecoord.DispatchOpts{
-		ModelID: "mock-8b", Kind: typesv1.RequestKind_REQUEST_KIND_CHAT,
-		Messages: []*typesv1.ChatMessage{{Role: "user", Content: "hi"}}, Tools: wireTools,
-	})
-	if err != nil {
-		t.Fatal(err)
+	dispatch := func() *tunnelv1.TokenChunk {
+		t.Helper()
+		_, acks, tokens, err := h.coord.Dispatch(fakecoord.DispatchOpts{
+			ModelID: "mock-8b", Kind: typesv1.RequestKind_REQUEST_KIND_CHAT,
+			Messages: []*typesv1.ChatMessage{{Role: "user", Content: "hi"}}, Tools: wireTools,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted(t, acks)
+		_, _, _, done := collectCalls(t, tokens)
+		return done
 	}
-	accepted(t, acks)
-	_, done := collect(t, tokens, 5*time.Second)
-	if done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR || strings.HasPrefix(done.GetError(), "JSON schema error") || done.GetError() == "" {
-		t.Fatalf("done = %v", done)
+	if done := dispatch(); done.GetInvalidRequest() || done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_TOOL_CALLS {
+		t.Errorf("an answer: done = %v", done)
+	}
+	eng.stream = []rt.Chunk{{Done: true, FinishReason: "error", Err: "llamacpp: Compute error."}}
+	if done := dispatch(); done.GetInvalidRequest() || done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR {
+		t.Errorf("a runtime failure in the stream: done = %v", done)
+	}
+	eng.stream = nil
+	eng.fail = errors.New("llamacpp: the model's answer was not the tool call the request requires")
+	if done := dispatch(); done.GetInvalidRequest() || done.GetFinishReason() != typesv1.FinishReason_FINISH_REASON_ERROR || done.GetError() == "" {
+		t.Errorf("a broken promise: done = %v", done)
 	}
 }
