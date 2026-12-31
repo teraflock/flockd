@@ -287,3 +287,83 @@ func TestLoadingIsVisible(t *testing.T) {
 		t.Fatalf("events = %v, want loading ... loaded", changes)
 	}
 }
+
+// GET /api/v1/throughput: tokens land in the bucket they were generated
+// in, whoever asked, and the series carries counts and nothing else.
+func TestThroughputAPI(t *testing.T) {
+	srv, eng := activityServer(t)
+	get := func() (gen.Throughput, string) {
+		t.Helper()
+		resp := apiGet(t, srv, "/api/v1/throughput")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/throughput = %d", resp.StatusCode)
+		}
+		var raw json.RawMessage
+		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var tp gen.Throughput
+		if err := json.Unmarshal(raw, &tp); err != nil {
+			t.Fatal(err)
+		}
+		return tp, string(raw)
+	}
+	sum := func(tp gen.Throughput) (tokens, requests int64) {
+		for _, b := range tp.Buckets {
+			tokens, requests = tokens+b.Tokens, requests+b.Requests
+		}
+		return tokens, requests
+	}
+
+	// Idle since the start: the bucket in progress (and at most the one
+	// before it), all zero.
+	tp, raw := get()
+	if tp.BucketSeconds != 10 || len(tp.Buckets) < 1 || len(tp.Buckets) > 2 || tp.Now.IsZero() {
+		t.Fatalf("idle series = %s", raw)
+	}
+	if tok, reqs := sum(tp); tok != 0 || reqs != 0 {
+		t.Fatalf("idle series has work: %s", raw)
+	}
+
+	// Three tokens of a mesh chat, then it is abandoned.
+	ts, err := eng.Complete(context.Background(), rt.CompletionRequest{Model: "chat-model", Kind: rt.KindChat, Origin: "mesh",
+		Messages: []rt.Message{{Role: "user", Content: "PRIVATE PROMPT TEXT"}}, Params: rt.GenerationParams{Seed: 1, MaxTokens: 500}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := ts.Recv(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tok, reqs := sum(func() gen.Throughput { tp, _ := get(); return tp }()); tok != 3 || reqs != 0 {
+		t.Fatalf("mid-request: %d tokens, %d requests", tok, reqs)
+	}
+	_ = ts.Close()
+
+	tp, raw = get()
+	if tok, reqs := sum(tp); tok != 3 || reqs != 1 {
+		t.Fatalf("after the request: %d tokens, %d requests: %s", tok, reqs, raw)
+	}
+	for i, b := range tp.Buckets {
+		if b.Start.Unix()%10 != 0 || (i > 0 && b.Start.Sub(tp.Buckets[i-1].Start) != 10*time.Second) {
+			t.Fatalf("buckets are not contiguous 10s steps: %s", raw)
+		}
+	}
+	if last := tp.Buckets[len(tp.Buckets)-1].Start; tp.Now.Sub(last) < 0 || tp.Now.Sub(last) >= 10*time.Second {
+		t.Fatalf("the last bucket (%s) is not the one in progress at %s", last, tp.Now)
+	}
+	if strings.Contains(raw, "PRIVATE") || strings.Contains(raw, "chat-model") {
+		t.Fatalf("more than counts in the series: %s", raw)
+	}
+
+	r2, err := http.Get(srv.URL + "/api/v1/throughput")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated = %d", r2.StatusCode)
+	}
+}

@@ -255,6 +255,24 @@ type ClientInterface interface {
 	// Corresponds with GET /api/v1/status (the `GetStatus` operationId).
 	GetStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetThroughput Tokens generated and requests finished, in 10-second buckets
+	//
+	// What the node generated over the last 30 minutes, as a series a
+	// chart can plot: one bucket per 10 seconds, oldest first, ending
+	// with the bucket in progress. Empty buckets are included, so a gap
+	// in the series never means "idle": the series simply starts no
+	// earlier than this daemon process did.
+	//
+	// `tokens` counts tokens as they are generated (in the bucket they
+	// were generated in, for every origin: the local API, the mesh and
+	// its verification checks); `requests` counts requests in the bucket
+	// they finished in. Counts only, in memory, of this process. Unlike
+	// `stats.tokens_per_sec_1m` nothing here is an average: a bucket
+	// with no work is 0.
+	//
+	// Corresponds with GET /api/v1/throughput (the `GetThroughput` operationId).
+	GetThroughput(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// CheckUpdate Run a version check now
 	//
 	// Fetches the version feed immediately (the daemon otherwise checks on startup and hourly) and returns the result.
@@ -648,6 +666,34 @@ func (c *Client) GetRequests(ctx context.Context, params *GetRequestsParams, req
 // Corresponds with GET /api/v1/status (the `GetStatus` operationId).
 func (c *Client) GetStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetStatusRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetThroughput Tokens generated and requests finished, in 10-second buckets
+//
+// What the node generated over the last 30 minutes, as a series a
+// chart can plot: one bucket per 10 seconds, oldest first, ending
+// with the bucket in progress. Empty buckets are included, so a gap
+// in the series never means "idle": the series simply starts no
+// earlier than this daemon process did.
+//
+// `tokens` counts tokens as they are generated (in the bucket they
+// were generated in, for every origin: the local API, the mesh and
+// its verification checks); `requests` counts requests in the bucket
+// they finished in. Counts only, in memory, of this process. Unlike
+// `stats.tokens_per_sec_1m` nothing here is an average: a bucket
+// with no work is 0.
+//
+// Corresponds with GET /api/v1/throughput (the `GetThroughput` operationId).
+func (c *Client) GetThroughput(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetThroughputRequest(c.Server)
 	if err != nil {
 		return nil, err
 	}
@@ -1396,6 +1442,33 @@ func NewGetStatusRequest(server string) (*http.Request, error) {
 	return req, nil
 }
 
+// NewGetThroughputRequest constructs an http.Request for the GetThroughput method
+func NewGetThroughputRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/api/v1/throughput")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewCheckUpdateRequest constructs an http.Request for the CheckUpdate method
 func NewCheckUpdateRequest(server string) (*http.Request, error) {
 	var err error
@@ -1665,6 +1738,26 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /api/v1/status (the `GetStatus` operationId).
 	GetStatusWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetStatusResponse, error)
+
+	// GetThroughputWithResponse Tokens generated and requests finished, in 10-second buckets
+	//
+	// What the node generated over the last 30 minutes, as a series a
+	// chart can plot: one bucket per 10 seconds, oldest first, ending
+	// with the bucket in progress. Empty buckets are included, so a gap
+	// in the series never means "idle": the series simply starts no
+	// earlier than this daemon process did.
+	//
+	// `tokens` counts tokens as they are generated (in the bucket they
+	// were generated in, for every origin: the local API, the mesh and
+	// its verification checks); `requests` counts requests in the bucket
+	// they finished in. Counts only, in memory, of this process. Unlike
+	// `stats.tokens_per_sec_1m` nothing here is an average: a bucket
+	// with no work is 0.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/v1/throughput (the `GetThroughput` operationId).
+	GetThroughputWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetThroughputResponse, error)
 
 	// CheckUpdateWithResponse Run a version check now
 	//
@@ -2846,6 +2939,54 @@ func (r GetStatusResponse) ContentType() string {
 	return ""
 }
 
+type GetThroughputResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *Throughput
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetThroughputResponse) GetJSON200() *Throughput {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetThroughputResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetBody returns the raw response body bytes
+func (r GetThroughputResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetThroughputResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetThroughputResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetThroughputResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type CheckUpdateResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -3236,6 +3377,32 @@ func (c *ClientWithResponses) GetStatusWithResponse(ctx context.Context, reqEdit
 		return nil, err
 	}
 	return ParseGetStatusResponse(rsp)
+}
+
+// GetThroughputWithResponse Tokens generated and requests finished, in 10-second buckets
+//
+// What the node generated over the last 30 minutes, as a series a
+// chart can plot: one bucket per 10 seconds, oldest first, ending
+// with the bucket in progress. Empty buckets are included, so a gap
+// in the series never means "idle": the series simply starts no
+// earlier than this daemon process did.
+//
+// `tokens` counts tokens as they are generated (in the bucket they
+// were generated in, for every origin: the local API, the mesh and
+// its verification checks); `requests` counts requests in the bucket
+// they finished in. Counts only, in memory, of this process. Unlike
+// `stats.tokens_per_sec_1m` nothing here is an average: a bucket
+// with no work is 0.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/v1/throughput (the `GetThroughput` operationId).
+func (c *ClientWithResponses) GetThroughputWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetThroughputResponse, error) {
+	rsp, err := c.GetThroughput(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetThroughputResponse(rsp)
 }
 
 // CheckUpdateWithResponse Run a version check now
@@ -4106,6 +4273,39 @@ func ParseGetStatusResponse(rsp *http.Response) (*GetStatusResponse, error) {
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest Status
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetThroughputResponse parses an HTTP response from a GetThroughputWithResponse call
+func ParseGetThroughputResponse(rsp *http.Response) (*GetThroughputResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetThroughputResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest Throughput
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

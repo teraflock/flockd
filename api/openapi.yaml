@@ -414,6 +414,32 @@ paths:
               schema: { $ref: "#/components/schemas/RequestActivity" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /api/v1/throughput:
+    get:
+      tags: [management]
+      operationId: getThroughput
+      summary: Tokens generated and requests finished, in 10-second buckets
+      description: |
+        What the node generated over the last 30 minutes, as a series a
+        chart can plot: one bucket per 10 seconds, oldest first, ending
+        with the bucket in progress. Empty buckets are included, so a gap
+        in the series never means "idle": the series simply starts no
+        earlier than this daemon process did.
+
+        `tokens` counts tokens as they are generated (in the bucket they
+        were generated in, for every origin: the local API, the mesh and
+        its verification checks); `requests` counts requests in the bucket
+        they finished in. Counts only, in memory, of this process. Unlike
+        `stats.tokens_per_sec_1m` nothing here is an average: a bucket
+        with no work is 0.
+      responses:
+        "200":
+          description: The series.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Throughput" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /api/v1/update/check:
     post:
       tags: [management]
@@ -1338,6 +1364,41 @@ components:
         operations:
           type: array
           items: { $ref: "#/components/schemas/ModelOperation" }
+
+    Throughput:
+      type: object
+      required: [now, bucket_seconds, buckets]
+      properties:
+        now:
+          type: string
+          format: date-time
+          description: The daemon's clock when the series was read.
+        bucket_seconds:
+          type: integer
+          description: Length of every bucket (10).
+        buckets:
+          type: array
+          description: >-
+            Oldest first, contiguous, at most 180 (30 minutes); the last
+            one is still in progress.
+          items: { $ref: "#/components/schemas/ThroughputBucket" }
+
+    ThroughputBucket:
+      type: object
+      required: [start, tokens, requests]
+      properties:
+        start:
+          type: string
+          format: date-time
+          description: When the bucket begins.
+        tokens:
+          type: integer
+          format: int64
+          description: Tokens generated in the bucket.
+        requests:
+          type: integer
+          format: int64
+          description: Requests that finished in the bucket.
 
     RequestActivity:
       type: object

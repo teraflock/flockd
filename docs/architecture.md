@@ -51,7 +51,7 @@ cgo (SPEC §A1.3).
 | `internal/decision` | Typed decisions (TypeSafe "System One", `POST /v1/systemone`): validates the public request into an ordered `runtime.DecisionInput`, builds the llama-server body with an order-preserving writer (never a marshalled map), maps the runtime's answers back in question order and writes the public response (`legend` rebuilt from the request). Contract: proto `docs/design-notes/2026-10-03-decision-models.md`. |
 | `internal/live` | Live activity: requests in flight per model (kind, origin, elapsed, tokens so far) and a 200-row ring of finished ones (duration, tokens, outcome), fed by the engine; behind `GET /api/v1/requests`, `status.activity`, the `request_started` / `request_finished` SSE events and `tera top`. Facts only, never request content. |
 | `internal/localapi` | Loopback HTTP: OpenAI-compatible `/v1/*`, typed decisions `/v1/systemone`, management `/api/v1/*` (bearer token), SSE `/api/v1/events`, embedded web dashboard. |
-| `internal/telemetry` | Rolling tok/s window, request counters, heartbeat assembly. |
+| `internal/telemetry` | Rolling tok/s window, request counters, heartbeat assembly. Also the throughput series behind `GET /api/v1/throughput`: tokens generated and requests finished per 10-second bucket over the last 30 minutes, in memory, counts only. |
 | `internal/svc` | launchd LaunchAgent (macOS), systemd user unit (Linux), Task Scheduler logon task (Windows, `schtasks /Create /XML`; per-user so the per-session idle source works). |
 | `web/` | Vite+React+TS+Tailwind dashboard, TanStack Query polling `/api/v1`; `dist/` committed and embedded via `go:embed`. |
 

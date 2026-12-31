@@ -918,6 +918,30 @@ type Status struct {
 	Version       string  `json:"version"`
 }
 
+// Throughput defines model for Throughput.
+type Throughput struct {
+	// BucketSeconds Length of every bucket (10).
+	BucketSeconds int `json:"bucket_seconds"`
+
+	// Buckets Oldest first, contiguous, at most 180 (30 minutes); the last one is still in progress.
+	Buckets []ThroughputBucket `json:"buckets"`
+
+	// Now The daemon's clock when the series was read.
+	Now time.Time `json:"now"`
+}
+
+// ThroughputBucket defines model for ThroughputBucket.
+type ThroughputBucket struct {
+	// Requests Requests that finished in the bucket.
+	Requests int64 `json:"requests"`
+
+	// Start When the bucket begins.
+	Start time.Time `json:"start"`
+
+	// Tokens Tokens generated in the bucket.
+	Tokens int64 `json:"tokens"`
+}
+
 // Update Result of the last version check against the mesh's version feed. `minimum` is the oldest daemon the coordinator still serves; below it the node is drained until updated.
 type Update struct {
 	Available    bool      `json:"available"`
@@ -1041,6 +1065,9 @@ type ServerInterface interface {
 	// GetStatus Node status snapshot
 	// (GET /api/v1/status)
 	GetStatus(w http.ResponseWriter, r *http.Request)
+	// GetThroughput Tokens generated and requests finished, in 10-second buckets
+	// (GET /api/v1/throughput)
+	GetThroughput(w http.ResponseWriter, r *http.Request)
 	// CheckUpdate Run a version check now
 	// (POST /api/v1/update/check)
 	CheckUpdate(w http.ResponseWriter, r *http.Request)
@@ -1489,6 +1516,20 @@ func (siw *ServerInterfaceWrapper) GetStatus(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// GetThroughput operation middleware
+func (siw *ServerInterfaceWrapper) GetThroughput(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetThroughput(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // CheckUpdate operation middleware
 func (siw *ServerInterfaceWrapper) CheckUpdate(w http.ResponseWriter, r *http.Request) {
 
@@ -1643,6 +1684,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/enroll/browser", wrapper.StartBrowserEnroll)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/activity", wrapper.GetActivity)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/requests", wrapper.GetRequests)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/throughput", wrapper.GetThroughput)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/update/check", wrapper.CheckUpdate)
 
 	return m

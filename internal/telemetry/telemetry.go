@@ -19,6 +19,7 @@ type Stats struct {
 
 	tokens   ring // token completion events
 	requests ring // request completion events
+	series   series
 
 	// Session counters: since this process started.
 	totalRequests   int64
@@ -83,6 +84,9 @@ func (s *Stats) RecordTokens(n int) {
 	for i := 0; i < n; i++ {
 		s.tokens.add(t)
 	}
+	if n > 0 {
+		s.series.at(t).tokens += int64(n)
+	}
 	s.totalTokens += int64(n)
 }
 
@@ -90,7 +94,9 @@ func (s *Stats) RecordTokens(n int) {
 func (s *Stats) RecordRequest(completionTokens int, payoutMicro int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.requests.add(s.now())
+	t := s.now()
+	s.requests.add(t)
+	s.series.at(t).requests++
 	s.totalRequests++
 	s.earnedMicrocred += payoutMicro
 	_ = completionTokens
@@ -149,6 +155,72 @@ func (s *Stats) Snapshot() Snapshot {
 		SessionEarnedMicrocred: s.earnedMicrocred,
 		LifetimeSince:          life.Since,
 	}
+}
+
+// The throughput series: what the node generated in each SeriesBucket of
+// the last SeriesWindow. It is what a chart of the node's work plots
+// (GET /api/v1/throughput). Counts only, of this process, in memory.
+const (
+	SeriesBucket = 10 * time.Second
+	SeriesWindow = 30 * time.Minute
+	seriesSlots  = int(SeriesWindow / SeriesBucket)
+)
+
+// Bucket is one SeriesBucket of work: tokens generated in it and
+// requests that finished in it.
+type Bucket struct {
+	Start    time.Time
+	Tokens   int64
+	Requests int64
+}
+
+// series is a ring of buckets addressed by time: slot i holds the bucket
+// whose index (unix time / SeriesBucket) is congruent to i, and is reset
+// when a later bucket lands on it.
+type series struct {
+	slots [seriesSlots]seriesSlot
+}
+
+type seriesSlot struct {
+	idx              int64
+	tokens, requests int64
+}
+
+func bucketIndex(t time.Time) int64 { return t.Unix() / int64(SeriesBucket/time.Second) }
+
+// slotOf is the ring slot of bucket idx (never negative, whatever the clock).
+func slotOf(idx int64) int {
+	n := int64(seriesSlots)
+	return int(((idx % n) + n) % n)
+}
+
+func (r *series) at(t time.Time) *seriesSlot {
+	idx := bucketIndex(t)
+	sl := &r.slots[slotOf(idx)]
+	if sl.idx != idx {
+		*sl = seriesSlot{idx: idx}
+	}
+	return sl
+}
+
+// Series returns the buckets of the last SeriesWindow, oldest first and
+// ending with the one in progress, empty ones included. It starts no
+// earlier than the bucket this process started in: before that there is
+// nothing to say, which is not the same as "nothing happened".
+func (s *Stats) Series() []Bucket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := bucketIndex(s.now())
+	first := max(last-int64(seriesSlots)+1, bucketIndex(s.started))
+	out := make([]Bucket, 0, max(last-first+1, 0))
+	for idx := first; idx <= last; idx++ {
+		b := Bucket{Start: time.Unix(idx*int64(SeriesBucket/time.Second), 0).UTC()}
+		if sl := s.series.slots[slotOf(idx)]; sl.idx == idx {
+			b.Tokens, b.Requests = sl.tokens, sl.requests
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 // HeartbeatInput carries the non-stats fields the builder needs.

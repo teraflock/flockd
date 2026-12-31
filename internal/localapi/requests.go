@@ -7,6 +7,7 @@ import (
 
 	"github.com/teraflock/flockd/internal/localapi/gen"
 	"github.com/teraflock/flockd/internal/models"
+	"github.com/teraflock/flockd/internal/telemetry"
 )
 
 // defaultRecentRequests is how many finished requests GET /api/v1/requests
@@ -103,6 +104,21 @@ func (s *Server) GetRequests(w http.ResponseWriter, _ *http.Request, params gen.
 				Outcome: gen.RequestOutcome(r.Outcome),
 			})
 		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// GetThroughput implements gen.ServerInterface: the series a chart of the
+// node's work plots.
+func (s *Server) GetThroughput(w http.ResponseWriter, _ *http.Request) {
+	series := s.deps.Engine.Stats().Series()
+	resp := gen.Throughput{
+		Now:           time.Now(),
+		BucketSeconds: int(telemetry.SeriesBucket / time.Second),
+		Buckets:       make([]gen.ThroughputBucket, 0, len(series)),
+	}
+	for _, b := range series {
+		resp.Buckets = append(resp.Buckets, gen.ThroughputBucket{Start: b.Start, Tokens: b.Tokens, Requests: b.Requests})
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
