@@ -50,13 +50,15 @@ const (
 	codeUnsupportedParameter = "unsupported_parameter"
 	codeInvalidTools         = "invalid_tools"
 	codeInvalidToolChoice    = "invalid_tool_choice"
+	codeTooManyTools         = "too_many_tools"
+	codeToolsTooLarge        = "tools_too_large"
 	codeInvalidFormat        = "invalid_response_format"
 	// The two schema codes are the gateway's: invalid_json_schema for a
 	// schema that is not one or that the runtime cannot compile,
 	// unsupported_json_schema for a keyword the runtime would ignore.
-	codeInvalidJSONSchema    = "invalid_json_schema"
-	codeUnsupportedSchema    = "unsupported_json_schema"
-	codeInvalidToolMessage   = "invalid_tool_message"
+	codeInvalidJSONSchema  = "invalid_json_schema"
+	codeUnsupportedSchema  = "unsupported_json_schema"
+	codeInvalidToolMessage = "invalid_tool_message"
 )
 
 // paramProblem is a 400 that names the field at fault.
@@ -95,7 +97,13 @@ func (r *oaChatRequest) chatTools() (*rt.Tools, *rt.ResponseFormat, *paramProble
 		return nil, nil, p
 	}
 	if size+formatSize > maxToolSchemaBytes {
-		return nil, nil, problemf(codeInvalidTools, "tools", "the tool definitions and the response schema together exceed %d KiB", maxToolSchemaBytes>>10)
+		// As the gateway names it: the tools when there are any, else the
+		// response format, which then holds all of the size.
+		param := "tools"
+		if len(defs) == 0 {
+			param = "response_format"
+		}
+		return nil, nil, problemf(codeToolsTooLarge, param, "the tool definitions and the response schema together are %d bytes; the limit is %d KiB", size+formatSize, maxToolSchemaBytes>>10)
 	}
 	choice, name, p := parseToolChoice(r.ToolChoice, defs)
 	if p != nil {
@@ -134,7 +142,7 @@ func parseToolDefinitions(raw json.RawMessage) (defs []rt.ToolDefinition, size i
 		return nil, 0, problemf(codeInvalidTools, "tools", `must be an array of {"type":"function","function":{"name":...,"description":...,"parameters":{...}}}`)
 	}
 	if len(in) > maxTools {
-		return nil, 0, problemf(codeInvalidTools, "tools", "a request may define at most %d tools, this one defines %d", maxTools, len(in))
+		return nil, 0, problemf(codeTooManyTools, "tools", "a request may define at most %d tools, this one defines %d", maxTools, len(in))
 	}
 	seen := map[string]bool{}
 	for n, t := range in {
@@ -196,15 +204,21 @@ func parseToolChoice(raw json.RawMessage, defs []rt.ToolDefinition) (rt.ToolChoi
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	if json.Unmarshal(raw, &named) != nil || named.Type != "function" || named.Function.Name == "" {
+	if json.Unmarshal(raw, &named) != nil || named.Type != "function" {
 		return 0, "", problemf(codeInvalidToolChoice, "tool_choice", forms)
+	}
+	if named.Function.Name == "" {
+		return 0, "", problemf(codeInvalidToolChoice, "tool_choice.function.name", forms)
+	}
+	if len(defs) == 0 {
+		return 0, "", problemf(codeInvalidToolChoice, "tool_choice", "naming a function needs tools to choose from")
 	}
 	for _, d := range defs {
 		if d.Name == named.Function.Name {
 			return rt.ToolChoiceNamed, d.Name, nil
 		}
 	}
-	return 0, "", problemf(codeInvalidToolChoice, "tool_choice", "names function %q, which tools does not define", named.Function.Name)
+	return 0, "", problemf(codeInvalidToolChoice, "tool_choice.function.name", "names function %q, which tools does not define", named.Function.Name)
 }
 
 func parseResponseFormat(raw json.RawMessage) (*rt.ResponseFormat, int, *paramProblem) {

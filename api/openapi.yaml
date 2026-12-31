@@ -568,8 +568,12 @@ paths:
           under a forced choice each call arrives whole in one piece. Ids
           are opaque and differ between runs.
         - `functions` and `function_call` are refused (400
-          `unsupported_parameter`). Other 400 codes: `invalid_tools`,
-          `invalid_tool_choice`, `invalid_response_format`,
+          `unsupported_parameter`). Other 400 codes, the gateway's:
+          `invalid_tools`, `too_many_tools` (over 128 definitions),
+          `tools_too_large` (over 256 KiB), `invalid_tool_choice`
+          (`param` is `tool_choice.function.name` for a function that
+          `tools` does not define), `invalid_response_format`,
+          `invalid_json_schema`, `unsupported_json_schema`,
           `invalid_tool_message`.
       security: []
       requestBody:
