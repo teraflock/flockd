@@ -555,8 +555,9 @@ paths:
           `const`, nullable types, `$defs` with local `$ref`, `anyOf`,
           `oneOf`, `allOf`, `pattern`, `format: date`, number ranges and
           string lengths. `not`, `patternProperties` and a remote `$ref`
-          are refused (400 `unsupported_schema`); a schema the runtime
-          cannot compile is a 400 whose message starts `JSON schema error`.
+          are refused (400 `unsupported_json_schema`); a schema the runtime
+          cannot compile is a 400 `invalid_json_schema` whose message
+          starts `JSON schema error`.
           Definitions and response schema together: at most 256 KiB.
         - The answer: `choices[].message.tool_calls` (`content` null when
           there is no text) or, streamed, `choices[].delta.tool_calls`

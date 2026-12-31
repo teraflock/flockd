@@ -309,7 +309,12 @@ func TestChatSchemaTheRuntimeRefusesIs400(t *testing.T) {
 		`"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"banana"}}}]`,
 	} {
 		a := chat(t, srv, "", rest)
-		if a.status != http.StatusBadRequest || a.Error.Type != "invalid_request_error" || !strings.HasPrefix(a.Error.Message, "JSON schema error at #: unrecognized type banana") {
+		wantParam := "response_format"
+		if strings.Contains(rest, `"tools"`) {
+			wantParam = "tools"
+		}
+		if a.status != http.StatusBadRequest || a.Error.Type != "invalid_request_error" || a.Error.Code != codeInvalidJSONSchema || a.Error.Param != wantParam ||
+			!strings.HasPrefix(a.Error.Message, "JSON schema error at #: unrecognized type banana") {
 			t.Errorf("%s: status %d: %s", rest, a.status, a.raw)
 		}
 	}
@@ -339,7 +344,7 @@ func TestChatToolValidation(t *testing.T) {
 		{"a name twice", "", `"tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"f"}}]`, codeInvalidTools, "tools[1].function.name"},
 		{"129 tools", "", `"tools":[` + strings.Join(many, ",") + `]`, codeInvalidTools, "tools"},
 		{"definitions over 256 KiB", "", `"tools":[` + big + `]`, codeInvalidTools, "tools"},
-		{"parameters that are not a schema object", "", fn(`"string"`), codeUnsupportedSchema, "tools[0].function.parameters"},
+		{"parameters that are not a schema object", "", fn(`"string"`), codeInvalidJSONSchema, "tools[0].function.parameters"},
 		{"not", "", fn(`{"type":"object","properties":{"a":{"not":{"type":"string"}}}}`), codeUnsupportedSchema, "tools[0].function.parameters.properties.a.not"},
 		{"patternProperties", "", fn(`{"type":"object","patternProperties":{"^x_":{"type":"integer"}}}`), codeUnsupportedSchema, "tools[0].function.parameters.patternProperties"},
 		{"a remote $ref", "", fn(`{"type":"object","properties":{"a":{"anyOf":[{"type":"null"},{"$ref":"https://example.com/s.json"}]}}}`), codeUnsupportedSchema, "tools[0].function.parameters.properties.a.anyOf[1].$ref"},

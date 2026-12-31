@@ -51,7 +51,11 @@ const (
 	codeInvalidTools         = "invalid_tools"
 	codeInvalidToolChoice    = "invalid_tool_choice"
 	codeInvalidFormat        = "invalid_response_format"
-	codeUnsupportedSchema    = "unsupported_schema"
+	// The two schema codes are the gateway's: invalid_json_schema for a
+	// schema that is not one or that the runtime cannot compile,
+	// unsupported_json_schema for a keyword the runtime would ignore.
+	codeInvalidJSONSchema    = "invalid_json_schema"
+	codeUnsupportedSchema    = "unsupported_json_schema"
 	codeInvalidToolMessage   = "invalid_tool_message"
 )
 
@@ -245,10 +249,10 @@ func canonicalSchema(raw json.RawMessage, param string) (string, *paramProblem) 
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
-		return "", problemf(codeUnsupportedSchema, param, "is not valid JSON")
+		return "", problemf(codeInvalidJSONSchema, param, "is not valid JSON")
 	}
 	if _, ok := v.(map[string]any); !ok {
-		return "", problemf(codeUnsupportedSchema, param, "must be a JSON Schema object")
+		return "", problemf(codeInvalidJSONSchema, param, "must be a JSON Schema object")
 	}
 	if at, why := unsupportedSchema(v, ""); why != "" {
 		return "", problemf(codeUnsupportedSchema, param+at, "%s", why)
@@ -257,7 +261,7 @@ func canonicalSchema(raw json.RawMessage, param string) (string, *paramProblem) 
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
-		return "", problemf(codeUnsupportedSchema, param, "is not valid JSON")
+		return "", problemf(codeInvalidJSONSchema, param, "is not valid JSON")
 	}
 	return strings.TrimRight(buf.String(), "\n"), nil
 }

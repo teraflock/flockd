@@ -159,8 +159,8 @@ call ends with `finish_reason: "length"` and the partial call. Ids are
 opaque and differ between runs. `response_format` constrains `content`
 only (reasoning is never constrained) and cannot be combined with `tools`.
 A schema may not use `not`, `patternProperties` or a remote `$ref` (400
-`unsupported_schema`); one the runtime cannot compile is a 400 whose
-message starts `JSON schema error`. The full list of rules and error codes
+`unsupported_json_schema`); one the runtime cannot compile is a 400
+`invalid_json_schema` whose message starts `JSON schema error`. The full list of rules and error codes
 is in `api/openapi.yaml` under `/v1/chat/completions`.
 
 A model serves all of this when its row in `GET /api/v1/models` has

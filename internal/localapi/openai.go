@@ -65,6 +65,22 @@ func writeEngineError(w http.ResponseWriter, err error) {
 	}
 }
 
+// writeGenerationError is writeEngineError for a chat or completion
+// request. A schema the runtime refused to compile gets the gateway's
+// code for it, invalid_json_schema, and names the parameter that held
+// the schema, so a client sees the same error here and on the mesh.
+func writeGenerationError(w http.ResponseWriter, creq rt.CompletionRequest, err error) {
+	if rt.IsInvalidInput(err) && (creq.ResponseFormat != nil || creq.Tools != nil) {
+		param := "tools"
+		if creq.ResponseFormat != nil {
+			param = "response_format"
+		}
+		writeParamError(w, http.StatusBadRequest, codeInvalidJSONSchema, param, err.Error())
+		return
+	}
+	writeEngineError(w, err)
+}
+
 // oaMessage is one request message. content is a string or the OpenAI
 // list of content parts; see content.go.
 type oaMessage struct {
@@ -355,7 +371,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaChatRequest, creq rt.CompletionRequest, object string) {
 	stream, err := s.complete(r.Context(), creq)
 	if err != nil {
-		writeEngineError(w, err)
+		writeGenerationError(w, creq, err)
 		return
 	}
 
@@ -371,7 +387,7 @@ func (s *Server) serveGeneration(w http.ResponseWriter, r *http.Request, oa oaCh
 		defer stream.Close()
 		text, reasoning, calls, usage, finish, derr := drainAnswer(stream)
 		if derr != nil {
-			writeEngineError(w, derr)
+			writeGenerationError(w, creq, derr)
 			return
 		}
 		resp := map[string]any{
