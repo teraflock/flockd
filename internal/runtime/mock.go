@@ -91,6 +91,12 @@ func (i *mockInstance) Complete(ctx context.Context, req CompletionRequest) (Tok
 	if req.Kind == KindEmbedding {
 		return i.embed(req), nil
 	}
+	if req.Kind == KindChat {
+		// Tools and response formats (mock_tools.go).
+		if ts, handled, err := i.mockStructured(ctx, req); handled {
+			return ts, err
+		}
+	}
 
 	genCtx, cancel := context.WithCancel(ctx)
 	ch := make(chan Chunk, 8)
