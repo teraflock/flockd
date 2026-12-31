@@ -613,7 +613,12 @@ type oaChatRequest struct {
 }
 
 // templateKwargs is the chat-template arguments for a reasoning effort.
-// A template uses the ones it knows and ignores the rest:
+// A template uses the ones it knows; some refuse a value they do not
+// know, with a 500 for the whole request, so what is sent follows what
+// the loaded model's template says it takes (sup, from /props).
+//
+// A template that reports no reasoning levels (qwen3.x, gpt-oss, any
+// build whose /props has no chat_template_caps) gets what it always got:
 //
 //   - "none": enable_thinking=false turns reasoning off for templates
 //     with that switch (the Qwen family); reasoning_effort=low is the
@@ -621,19 +626,88 @@ type oaChatRequest struct {
 //   - "low", "medium", "high": reasoning_effort, for templates that take
 //     a level; the others keep their default.
 //
+// A template that lists its levels (chat_template_caps
+// .reasoning_effort_levels; qwen4 lists low, high, xhigh) is sent only
+// what it lists:
+//
+//   - "none": the template's off level ("none" or "off") when it lists
+//     one, with enable_thinking=false beside it; else enable_thinking=false
+//     alone when the template has that switch; else its lowest level.
+//     Never the switch with a level that is not an off level: qwen4
+//     answers "Conflicting thinking settings: enable_thinking=false with
+//     reasoning_effort=low".
+//   - a level it lists: that level.
+//   - a level it does not list ("medium" on qwen4, which answers
+//     "Unexpected reasoning effort medium"): the nearest one it lists, and
+//     of two equally near the lower. Reasoning tokens are billed and
+//     waited for, so a request is never given more than it asked for when
+//     less is as close.
+//
 // The arguments, not llama-server's top-level reasoning_effort, because
 // both runtime builds in the catalog read them (b9892 ignores the
 // top-level field). Checked 2026-11-29 on llamacpp-b11382-3 and
 // llamacpp-b9892-6: qwen3-8b answered in 4 tokens with
-// enable_thinking=false where its default spent 600 reasoning.
-func templateKwargs(effort string) map[string]any {
+// enable_thinking=false where its default spent 600 reasoning. Checked
+// 2026-12-31 on llamacpp-b13368-1 with qwen4-35b-a3b: none, low, medium
+// and high all answer, none with no reasoning.
+func templateKwargs(effort string, sup toolSupport) map[string]any {
 	switch effort {
-	case rt.ReasoningNone:
-		return map[string]any{"enable_thinking": false, "reasoning_effort": rt.ReasoningLow}
-	case rt.ReasoningLow, rt.ReasoningMedium, rt.ReasoningHigh:
+	case rt.ReasoningNone, rt.ReasoningLow, rt.ReasoningMedium, rt.ReasoningHigh:
+	default:
+		return nil
+	}
+	if len(sup.effortLevels) == 0 {
+		if effort == rt.ReasoningNone {
+			return map[string]any{"enable_thinking": false, "reasoning_effort": rt.ReasoningLow}
+		}
 		return map[string]any{"reasoning_effort": effort}
 	}
+	if effort == rt.ReasoningNone {
+		for _, off := range []string{"none", "off"} {
+			if slices.Contains(sup.effortLevels, off) {
+				return map[string]any{"enable_thinking": false, "reasoning_effort": off}
+			}
+		}
+		if sup.thinkingSwitch {
+			return map[string]any{"enable_thinking": false}
+		}
+	}
+	if level := nearestEffort(effort, sup.effortLevels); level != "" {
+		return map[string]any{"reasoning_effort": level}
+	}
 	return nil
+}
+
+// effortScale orders the reasoning levels templates use, least first.
+var effortScale = []string{"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// nearestEffort is the listed level nearest to want on effortScale, the
+// lower of two equally near; "" when none of the listed levels is on the
+// scale. "none" and "off" are one step: both are no reasoning.
+func nearestEffort(want string, listed []string) string {
+	rank := func(level string) int {
+		n := slices.Index(effortScale, level)
+		if n > 0 {
+			n-- // "off" stands where "none" does
+		}
+		return n
+	}
+	at := rank(want)
+	best, bestDist := "", 0
+	for _, level := range listed {
+		r := rank(level)
+		if r < 0 {
+			continue
+		}
+		dist := r - at
+		if dist < 0 {
+			dist = -dist
+		}
+		if best == "" || dist < bestDist || (dist == bestDist && r < rank(best)) {
+			best, bestDist = level, dist
+		}
+	}
+	return best
 }
 
 type oaStreamOpt struct {
@@ -701,7 +775,10 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		body.Prompt = req.Prompt
 	} else {
 		body.Messages = oaMessages(req.Messages)
-		body.ChatTemplateKwargs = templateKwargs(req.Params.ReasoningEffort)
+		if req.Params.ReasoningEffort != "" {
+			// What the template takes was asked of the runtime at load.
+			body.ChatTemplateKwargs = templateKwargs(req.Params.ReasoningEffort, i.toolSupport(ctx))
+		}
 	}
 	// Tools and structured output are chat's; a completion has neither.
 	var shaper *toolShaper

@@ -432,6 +432,7 @@ func TestReasoningEffortIsSentAsTemplateArguments(t *testing.T) {
 		{"default", rt.KindChat, "", nil},
 		{"none", rt.KindChat, rt.ReasoningNone, map[string]any{"enable_thinking": false, "reasoning_effort": "low"}},
 		{"low", rt.KindChat, rt.ReasoningLow, map[string]any{"reasoning_effort": "low"}},
+		{"medium", rt.KindChat, rt.ReasoningMedium, map[string]any{"reasoning_effort": "medium"}},
 		{"high", rt.KindChat, rt.ReasoningHigh, map[string]any{"reasoning_effort": "high"}},
 		{"unknown value", rt.KindChat, "maximum", nil},
 		{"completion", rt.KindCompletion, rt.ReasoningNone, nil},
@@ -439,6 +440,11 @@ func TestReasoningEffortIsSentAsTemplateArguments(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var got map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					// /props: a build that reports nothing about its template.
+					http.NotFound(w, r)
+					return
+				}
 				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 					t.Errorf("decode: %v", err)
 				}

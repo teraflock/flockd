@@ -553,7 +553,7 @@ func TestToolsLeaveReasoningControlsAsTheyWere(t *testing.T) {
 				t.Errorf("choice %d effort %q: thinking_budget_tokens sent", choice, effort)
 			}
 			got, _ := json.Marshal(body["chat_template_kwargs"])
-			want, _ := json.Marshal(templateKwargs(effort))
+			want, _ := json.Marshal(templateKwargs(effort, toolSupport{}))
 			if string(got) != string(want) {
 				t.Errorf("choice %d effort %q: chat_template_kwargs = %s, want %s", choice, effort, got, want)
 			}

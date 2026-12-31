@@ -789,7 +789,8 @@ func newToolCallID() string {
 //	               a model (the certification suite does, models#14).
 var toolOpeners = []string{"<tool_call>", "[TOOL_CALLS]"}
 
-// toolSupport is what was learned about the loaded model's template.
+// toolSupport is what was learned about the loaded model's template: for
+// tool calls, and for reasoning effort.
 type toolSupport struct {
 	// caps: /props reported the template's capabilities; toolCalls is
 	// then whether it renders an assistant message's tool calls.
@@ -801,6 +802,12 @@ type toolSupport struct {
 	opener    string
 	openerID  int
 	hasOpener bool
+	// effortLevels is the reasoning levels the template says it takes
+	// (chat_template_caps.reasoning_effort_levels; empty when it says
+	// nothing), and thinkingSwitch whether the template reads
+	// enable_thinking. Both steer templateKwargs.
+	effortLevels   []string
+	thinkingSwitch bool
 }
 
 // rendersToolCalls reports whether tool-call messages can be sent to the
@@ -856,7 +863,8 @@ func probeToolSupport(ctx context.Context, client *http.Client, baseURL string) 
 	var props struct {
 		ChatTemplate string `json:"chat_template"`
 		Caps         *struct {
-			ToolCalls bool `json:"supports_tool_calls"`
+			ToolCalls    bool     `json:"supports_tool_calls"`
+			EffortLevels []string `json:"reasoning_effort_levels"`
 		} `json:"chat_template_caps"`
 	}
 	status, err := getStatusJSON(ctx, client, baseURL+"/props", &props)
@@ -869,7 +877,9 @@ func probeToolSupport(ctx context.Context, client *http.Client, baseURL string) 
 	}
 	if props.Caps != nil {
 		sup.caps, sup.toolCalls = true, props.Caps.ToolCalls
+		sup.effortLevels = props.Caps.EffortLevels
 	}
+	sup.thinkingSwitch = strings.Contains(props.ChatTemplate, "enable_thinking")
 	for _, opener := range toolOpeners {
 		if !strings.Contains(props.ChatTemplate, opener) {
 			continue

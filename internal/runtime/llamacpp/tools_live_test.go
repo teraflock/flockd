@@ -22,8 +22,10 @@ import (
 //	FLOCKD_TOOLS_LIVE=http://127.0.0.1:<port> go test ./internal/runtime/llamacpp/ -run TestToolsLive -v
 //
 // Last run 2026-12-31 against llamacpp-b13368-1 (darwin/arm64 metal)
-// holding qwen4-35b-a3b Q4_K_M, qwen2.5-1.5b-instruct Q4_K_M and (no
-// known opener: the fallbacks) llama-3.2-3b-instruct Q4_K_M.
+// holding qwen4-35b-a3b Q4_K_M (reasoning off and default); earlier the
+// same day, before the reasoning-effort cases were added, also
+// qwen2.5-1.5b-instruct Q4_K_M and (no known opener: the fallbacks)
+// llama-3.2-3b-instruct Q4_K_M.
 func TestToolsLive(t *testing.T) {
 	base := strings.TrimRight(os.Getenv("FLOCKD_TOOLS_LIVE"), "/")
 	if base == "" {
@@ -99,19 +101,21 @@ func TestToolsLive(t *testing.T) {
 		}
 	}
 
-	// Reasoning off is tried only where the model's template takes this
-	// adapter's arguments for it: qwen4's refuses them for any request,
-	// with or without tools ("Conflicting thinking settings:
-	// enable_thinking=false with reasoning_effort=low", 2026-12-31).
-	efforts := []string{""}
-	cutOffEffort := ""
-	if ts, err := inst.Complete(ctx, rt.CompletionRequest{Kind: rt.KindChat, Messages: hello,
-		Params: rt.GenerationParams{Seed: 1, MaxTokens: 8, ReasoningEffort: rt.ReasoningNone}}); err != nil {
-		t.Logf("NOTE: reasoning off is not served by this model's template, skipping those cases: %v", err)
-	} else {
-		_ = ts.Close()
-		efforts, cutOffEffort = []string{rt.ReasoningNone, ""}, rt.ReasoningNone
-	}
+	// Every reasoning effort is one the template takes (templateKwargs
+	// sends what /props says it does), and "none" reasons nothing.
+	t.Run("reasoning efforts", func(t *testing.T) {
+		for _, effort := range []string{rt.ReasoningNone, rt.ReasoningLow, rt.ReasoningMedium, rt.ReasoningHigh} {
+			t.Logf("effort %q sends %v", effort, templateKwargs(effort, sup))
+			a := ask(t, effort, 600, nil, nil, []rt.Message{user("What is 17 times 23? Answer with the number.")})
+			if a.err != "" || !strings.Contains(a.text, "391") {
+				t.Errorf("effort %q: answer = %+v", effort, a)
+			}
+			if effort == rt.ReasoningNone && a.reasoning != "" {
+				t.Errorf("effort none reasoned: %q", a.reasoning)
+			}
+		}
+	})
+	efforts, cutOffEffort := []string{rt.ReasoningNone, ""}, rt.ReasoningNone
 
 	for _, effort := range efforts {
 		name := "reasoning off"
