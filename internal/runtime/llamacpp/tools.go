@@ -38,10 +38,14 @@ import (
 //     it streams and turned into ToolCallDeltas (forcedScanner). Every
 //     call's arguments therefore match its parameters schema, `strict` or
 //     not.
-//   - NONE: the definitions stay in the prompt and the template family's
-//     call-opening token is forbidden with `logit_bias`. Its id is looked
-//     up through the runtime's /tokenize once per loaded model
-//     (toolSupport). A model whose template has no known opener gets no
+//   - NONE: no `tools` either. The definitions stay in the prompt as
+//     system text that says they cannot be called in this reply
+//     (noneInstructions), and the template family's call-opening and
+//     call-closing tokens are forbidden with `logit_bias`. Their ids are
+//     looked up through the runtime's /tokenize once per loaded model
+//     (toolSupport). What the model still spells out of the family's
+//     markers with ordinary tokens is taken out of the text
+//     (markupFilter). A model whose template has no known opener gets no
 //     definitions and a conversation with its earlier calls written out
 //     as prose instead (see planTools).
 //
@@ -181,10 +185,24 @@ func (i *instance) planTools(ctx context.Context, req rt.CompletionRequest, body
 			body.Messages = flattenToolMessages(req.Messages, flatProse)
 			return &toolShaper{mode: shapeNone}, nil
 		}
-		body.Tools = oaTools(tools.Definitions)
-		body.ToolChoice = "none"
+		// The definitions are not handed to the runtime as `tools`: its
+		// template would then tell the model how to write a call, and
+		// with the opener forbidden a model that sets out to call writes
+		// one some other way or writes nothing (see noneInstructions for
+		// what was measured). They are system text instead, which says
+		// they cannot be called here. The earlier calls of the
+		// conversation go to the template as they are when it renders
+		// them without `tools`.
+		msgs := body.Messages
+		if usesToolMessages(req.Messages) && !sup.rendersToolCalls() {
+			msgs = flattenToolMessages(req.Messages, flatProse)
+		}
+		body.Messages = withSystem(msgs, noneInstructions(tools.Definitions))
 		body.LogitBias = [][2]any{{sup.openerID, false}}
-		return &toolShaper{mode: shapeNone}, nil
+		if sup.hasCloser {
+			body.LogitBias = append(body.LogitBias, [2]any{sup.closerID, false})
+		}
+		return &toolShaper{mode: shapeNone, scrub: newMarkupFilter(sup.opener, sup.closer)}, nil
 
 	case rt.ToolChoiceRequired, rt.ToolChoiceNamed:
 		named := ""
@@ -382,6 +400,101 @@ func marshalPlain(v any) []byte {
 		return []byte("null")
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
+// ---- tool_choice "none" ----
+
+// noneInstructions is the system text of tool_choice "none": the
+// request's functions, as context the model cannot act on.
+//
+// Before, the definitions went to the runtime as `tools` with
+// `tool_choice: "none"` and only the opener was forbidden. The template
+// then still told the model how to call, and a model that set out to
+// call did one of these instead (llamacpp-b13368-1, 2026-12-31, eight
+// conversations, reasoning off, temperature 0 and sampled seeds):
+//
+//	qwen2.5-1.5b   33 of 64 answers bad: 19 empty, 14 the call as bare
+//	               JSON, 8 of those followed by a literal </tool_call>.
+//	qwen4-35b-a3b  9 of 32 bad: tool markup of its own invention
+//	               (<function_calls><invoke …>), a spelled-out
+//	               <tool_call>, a stray </think>, "[]", and "[System:
+//	               Empty message content sanitised to satisfy protocol]".
+//
+// With the definitions as this text and no `tools`, the same requests:
+// 63 of 64 clean on qwen2.5-1.5b and 32 of 32 on qwen4 (the answers say
+// in words that a function would be needed, or answer from the results
+// already in the conversation). Forbidding the closer as well changes
+// nothing on its own; it stays as the cheap half of the guard.
+func noneInstructions(defs []rt.ToolDefinition) string {
+	fns := make([]oaFunction, len(defs))
+	for n, d := range defs {
+		fns[n] = oaFunction{Name: d.Name, Description: d.Description, Parameters: parametersOf(d)}
+	}
+	return "Functions that exist in this conversation (you cannot call them in this reply; answer in plain text):\n" + string(marshalPlain(fns))
+}
+
+// markupFilter takes the tool markers of a template family out of a
+// streamed text. Forbidding a marker's token stops the model writing it
+// as that token; a model can still spell it with ordinary ones
+// ("<", "tool", "_call", ">"), and under "none" the answer is promised
+// to hold no tool markup. Text that could be the start of a marker is
+// held back until the next piece settles it.
+type markupFilter struct {
+	markers []string
+	held    string
+}
+
+// newMarkupFilter is nil when there is no marker to look for.
+func newMarkupFilter(markers ...string) *markupFilter {
+	f := &markupFilter{}
+	for _, m := range markers {
+		if m != "" {
+			f.markers = append(f.markers, m)
+		}
+	}
+	if len(f.markers) == 0 {
+		return nil
+	}
+	return f
+}
+
+// write takes the next piece of the text and returns what can be relayed.
+func (f *markupFilter) write(text string) string {
+	if f == nil {
+		return text
+	}
+	s := f.held + text
+	// Taking one marker out can join the text around it into another.
+	for again := true; again; {
+		again = false
+		for _, m := range f.markers {
+			if strings.Contains(s, m) {
+				s, again = strings.ReplaceAll(s, m, ""), true
+			}
+		}
+	}
+	hold := 0
+	for _, m := range f.markers {
+		for n := min(len(m)-1, len(s)); n > hold; n-- {
+			if strings.HasSuffix(s, m[:n]) {
+				hold = n
+				break
+			}
+		}
+	}
+	f.held = s[len(s)-hold:]
+	return s[:len(s)-hold]
+}
+
+// flush returns the text still held back when the answer ends: the start
+// of a marker that never became one.
+func (f *markupFilter) flush() string {
+	if f == nil {
+		return ""
+	}
+	held := f.held
+	f.held = ""
+	return held
 }
 
 // ---- forced choice as schema-constrained output ----
@@ -639,6 +752,7 @@ type toolShaper struct {
 	one     bool            // at most one call
 	defined map[string]bool // forced: the request's functions
 	newID   func() string   // forced: the id of a call
+	scrub   *markupFilter   // none: takes the family's markers out of the text
 
 	scan  forcedScanner
 	calls int          // calls begun so far
@@ -653,8 +767,12 @@ type toolShaper struct {
 
 // content takes a content delta and returns the text to relay with the
 // calls it completed. Under a forced choice the text is the calls and
-// nothing of it is relayed as text.
+// nothing of it is relayed as text; under "none" the family's tool
+// markers are taken out of it.
 func (s *toolShaper) content(text string) (string, []rt.ToolCallDelta, error) {
+	if s != nil && s.mode == shapeNone {
+		return s.scrub.write(text), nil, nil
+	}
 	if s == nil || s.mode != shapeForced || text == "" {
 		return text, nil, nil
 	}
@@ -722,6 +840,16 @@ func (s *toolShaper) native(calls []oaToolCallDelta) ([]rt.ToolCallDelta, error)
 	return out, nil
 }
 
+// tail is the text the shaper still holds when the stream ends (under
+// "none": the start of a marker that never became one). It is asked for
+// once, before finish.
+func (s *toolShaper) tail() string {
+	if s == nil || s.mode != shapeNone {
+		return ""
+	}
+	return s.scrub.flush()
+}
+
 // finish takes the runtime's finish reason and returns the answer's, with
 // the call the answer was cut off inside, if there is one to relay.
 func (s *toolShaper) finish(reason string) ([]rt.ToolCallDelta, string, error) {
@@ -778,16 +906,23 @@ func newToolCallID() string {
 
 // ---- what the loaded model's template can do ----
 
-// toolOpeners are the tokens that open a tool call, per chat-template
-// family. A model belongs to the family whose opener its template
-// contains. Forbidding the token is how tool_choice "none" is kept, so an
-// entry is only as good as its check against a real model of the family:
+// toolFamilies are the markers of a tool call, per chat-template family:
+// the token that opens one and, where the family has one, the token that
+// closes it. A model belongs to the family whose opener its template
+// contains. Forbidding the tokens is how tool_choice "none" is kept, so
+// an entry is only as good as its check against a real model of the
+// family:
 //
-//	<tool_call>    Hermes-style templates: Qwen 2.5, 3, 3.6, 4. Checked on
-//	               qwen4-35b-a3b and qwen3.6-35b-a3b (llamacpp-b13368-1).
-//	[TOOL_CALLS]   Mistral. Listed from the template; not yet checked on
-//	               a model (the certification suite does, models#14).
-var toolOpeners = []string{"<tool_call>", "[TOOL_CALLS]"}
+//	<tool_call> </tool_call>   Hermes-style templates: Qwen 2.5, 3, 3.6,
+//	               4. Checked on qwen4-35b-a3b, qwen3.6-35b-a3b and
+//	               qwen2.5-1.5b (llamacpp-b13368-1).
+//	[TOOL_CALLS]   Mistral; a call ends with the message. Listed from the
+//	               template; not yet checked on a model (the
+//	               certification suite does, models#14).
+var toolFamilies = []struct{ opener, closer string }{
+	{"<tool_call>", "</tool_call>"},
+	{"[TOOL_CALLS]", ""},
+}
 
 // toolSupport is what was learned about the loaded model's template: for
 // tool calls, and for reasoning effort.
@@ -802,6 +937,11 @@ type toolSupport struct {
 	opener    string
 	openerID  int
 	hasOpener bool
+	// closer is the family's call-closing token ("" when it has none) and
+	// closerID its id; hasCloser is false when it is not a single token.
+	closer    string
+	closerID  int
+	hasCloser bool
 	// effortLevels is the reasoning levels the template says it takes
 	// (chat_template_caps.reasoning_effort_levels; empty when it says
 	// nothing), and thinkingSwitch whether the template reads
@@ -880,16 +1020,22 @@ func probeToolSupport(ctx context.Context, client *http.Client, baseURL string) 
 		sup.effortLevels = props.Caps.EffortLevels
 	}
 	sup.thinkingSwitch = strings.Contains(props.ChatTemplate, "enable_thinking")
-	for _, opener := range toolOpeners {
-		if !strings.Contains(props.ChatTemplate, opener) {
+	for _, family := range toolFamilies {
+		if !strings.Contains(props.ChatTemplate, family.opener) {
 			continue
 		}
-		id, ok, terr := tokenID(ctx, client, baseURL, opener)
+		id, ok, terr := tokenID(ctx, client, baseURL, family.opener)
 		if terr != nil {
 			return toolSupport{}, terr
 		}
-		if ok {
-			sup.opener, sup.openerID, sup.hasOpener = opener, id, true
+		if !ok {
+			break
+		}
+		sup.opener, sup.openerID, sup.hasOpener = family.opener, id, true
+		if sup.closer = family.closer; sup.closer != "" {
+			if sup.closerID, sup.hasCloser, terr = tokenID(ctx, client, baseURL, sup.closer); terr != nil {
+				return toolSupport{}, terr
+			}
 		}
 		break
 	}

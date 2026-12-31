@@ -894,6 +894,13 @@ func parseSSE(ctx context.Context, resp *http.Response, ch chan<- rt.Chunk, shap
 	} else if finish == "" {
 		finish = "stop"
 	}
+	if tail := shaper.tail(); tail != "" {
+		// Text the shaper held back to the end. It is part of a token
+		// already counted, so it counts as none.
+		if !send(ctx, ch, rt.Chunk{Delta: tail}) {
+			return
+		}
+	}
 	last, finish, err := shaper.finish(finish)
 	if err != nil {
 		fail(err)

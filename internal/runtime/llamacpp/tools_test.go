@@ -40,7 +40,7 @@ func newToolServer(t *testing.T) *toolServer {
 	s := &toolServer{
 		template: "{{ '<tool_call>' }}",
 		caps:     `{"supports_tools":true,"supports_tool_calls":true}`,
-		tokens:   map[string][]int{"<tool_call>": {248058}},
+		tokens:   map[string][]int{"<tool_call>": {248058}, "</tool_call>": {248059}},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/props", func(w http.ResponseWriter, _ *http.Request) {
@@ -261,7 +261,7 @@ func TestAutoSendsTheRuntimesOwnTools(t *testing.T) {
 	}
 }
 
-func TestNoneKeepsTheDefinitionsAndForbidsTheOpeningToken(t *testing.T) {
+func TestNoneKeepsTheDefinitionsAsTextAndForbidsTheMarkers(t *testing.T) {
 	s := newToolServer(t)
 	s.events = []string{contentEvent("It is raining."), finishEvent("stop")}
 	inst := testInstance(t, s.URL)
@@ -276,15 +276,27 @@ func TestNoneKeepsTheDefinitionsAndForbidsTheOpeningToken(t *testing.T) {
 		}
 	}
 	body := s.last(t)
-	if body["tool_choice"] != "none" || len(body["tools"].([]any)) != 1 {
-		t.Errorf("none must keep the definitions with tool_choice none: %s", s.lastRaw())
+	// Nothing callable goes to the runtime: its template would tell the
+	// model how to call.
+	for _, banned := range []string{`"tools"`, `"tool_choice"`, `"response_format"`} {
+		if strings.Contains(s.lastRaw(), banned) {
+			t.Errorf("a none request carries %s: %s", banned, s.lastRaw())
+		}
 	}
-	if got, _ := json.Marshal(body["logit_bias"]); string(got) != `[[248058,false]]` {
-		t.Errorf("logit_bias = %s, want the opener's id from /tokenize, forbidden", got)
+	// The definitions are system text, ahead of the conversation.
+	msgs := body["messages"].([]any)
+	sys, _ := msgs[0].(map[string]any)
+	text, _ := sys["content"].(string)
+	if len(msgs) != 2 || sys["role"] != "system" || !strings.Contains(text, "cannot call") ||
+		!strings.Contains(text, `"name":"get_weather"`) || !strings.Contains(text, `"city"`) {
+		t.Errorf("messages = %v, want the definitions as a system message", msgs)
+	}
+	if got, _ := json.Marshal(body["logit_bias"]); string(got) != `[[248058,false],[248059,false]]` {
+		t.Errorf("logit_bias = %s, want the opener's and the closer's ids from /tokenize, forbidden", got)
 	}
 	// Looked up once per loaded model, not per request.
-	if s.props != 1 || s.tokenize != 1 {
-		t.Errorf("props asked %d times and tokenize %d, want once each", s.props, s.tokenize)
+	if s.props != 1 || s.tokenize != 2 {
+		t.Errorf("props asked %d times and tokenize %d, want once and twice (opener, closer)", s.props, s.tokenize)
 	}
 	if !inst.ServesTools() {
 		t.Error("a chat model with a known opener serves tools")
@@ -299,6 +311,81 @@ func TestNoneFollowsTheModelsVocabularyNotAConstant(t *testing.T) {
 	complete(t, s, chatReq(&rt.Tools{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceNone}, nil))
 	if got, _ := json.Marshal(s.last(t)["logit_bias"]); string(got) != `[[9,false]]` {
 		t.Errorf("logit_bias = %s, want [[9,false]]", got)
+	}
+}
+
+// The request's own system message keeps its place and the definitions
+// follow it; the earlier calls of the conversation go to the template as
+// they are.
+func TestNoneWithASystemMessageAndEarlierCalls(t *testing.T) {
+	s := newToolServer(t)
+	s.events = []string{contentEvent("About nine."), finishEvent("stop")}
+	complete(t, s, chatReq(&rt.Tools{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceNone}, nil,
+		rt.Message{Role: "system", Content: "Be terse."},
+		rt.Message{Role: "user", Content: "Weather in Paris?"},
+		rt.Message{Role: "assistant", ToolCalls: []rt.ToolCall{{ID: "c1", Name: "get_weather", ArgumentsJSON: `{"city":"Paris"}`}}},
+		rt.Message{Role: "tool", ToolCallID: "c1", Content: `{"temp_c":7}`},
+		rt.Message{Role: "user", Content: "And the time in Tokyo?"},
+	))
+	msgs := s.last(t)["messages"].([]any)
+	if len(msgs) != 5 {
+		t.Fatalf("messages = %v", msgs)
+	}
+	sys := msgs[0].(map[string]any)["content"].(string)
+	if !strings.HasPrefix(sys, "Be terse.\n\nFunctions that exist") {
+		t.Errorf("system = %q, want the request's own text first", sys)
+	}
+	if call := msgs[2].(map[string]any); call["tool_calls"] == nil {
+		t.Errorf("the earlier call = %v, want it sent as a call", call)
+	}
+	if result := msgs[3].(map[string]any); result["role"] != "tool" || result["tool_call_id"] != "c1" {
+		t.Errorf("the result = %v", result)
+	}
+}
+
+// A family whose closer is not one token in this vocabulary: the opener
+// alone is forbidden.
+func TestNoneWithACloserOfSeveralTokens(t *testing.T) {
+	s := newToolServer(t)
+	s.tokens["</tool_call>"] = []int{522, 14506, 62}
+	s.events = []string{finishEvent("stop")}
+	complete(t, s, chatReq(&rt.Tools{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceNone}, nil))
+	if got, _ := json.Marshal(s.last(t)["logit_bias"]); string(got) != `[[248058,false]]` {
+		t.Errorf("logit_bias = %s, want the opener alone", got)
+	}
+}
+
+// A marker the model spelled out with ordinary tokens does not reach the
+// answer, however the stream split it; text that only looks like the
+// start of one does.
+func TestNoneTakesSpelledOutMarkersOutOfTheText(t *testing.T) {
+	scrub := func() *toolShaper {
+		return &toolShaper{mode: shapeNone, scrub: newMarkupFilter("<tool_call>", "</tool_call>")}
+	}
+	for _, c := range []struct {
+		name   string
+		pieces []string
+		want   string
+	}{
+		{"a closer after bare JSON", []string{`{"name":"get_time"}`, "\n", "</tool_call>"}, `{"name":"get_time"}` + "\n"},
+		{"split across pieces", []string{"Sure. <", "tool", "_call", ">", `{"name":"f"}`, "</tool", "_call>", " done"}, `Sure. {"name":"f"} done`},
+		{"one character at a time", strings.Split("a</tool_call>b<tool_call>c", ""), "abc"},
+		{"a marker made by removing one", []string{"<tool_<tool_call>call>x"}, "x"},
+		{"not a marker after all", []string{"if a <", "tool", "box> and 1 </", "b>"}, "if a <toolbox> and 1 </b>"},
+		{"the start of one at the end", []string{"ends with <tool"}, "ends with <tool"},
+		{"plain text", []string{"It is ", "raining."}, "It is raining."},
+	} {
+		events := make([]string, 0, len(c.pieces)+1)
+		for _, p := range c.pieces {
+			events = append(events, contentEvent(p))
+		}
+		a := shaped(t, scrub(), append(events, finishEvent("stop"))...)
+		if a.text != c.want || a.finish != "stop" || a.err != "" {
+			t.Errorf("%s: answer = %+v, want text %q", c.name, a, c.want)
+		}
+	}
+	if f := newMarkupFilter("", ""); f != nil || f.write("x") != "x" || f.flush() != "" {
+		t.Error("no markers: no filter, and a nil filter passes text through")
 	}
 }
 
@@ -924,7 +1011,8 @@ func TestToolSupportProbe(t *testing.T) {
 			t.Fatalf("support without a runtime = %+v", sup)
 		}
 		inst.baseURL = url
-		if sup := inst.toolSupport(context.Background()); !sup.hasOpener || sup.opener != "<tool_call>" || sup.openerID != 248058 || !inst.ServesTools() {
+		if sup := inst.toolSupport(context.Background()); !sup.hasOpener || sup.opener != "<tool_call>" || sup.openerID != 248058 ||
+			!sup.hasCloser || sup.closer != "</tool_call>" || sup.closerID != 248059 || !inst.ServesTools() {
 			t.Fatalf("support = %+v", sup)
 		}
 	})

@@ -150,7 +150,7 @@ What each choice promises, and what the node does to keep it on llama.cpp
 | `"auto"` (default with tools) | text, calls, or both | llama-server's own `tools`; arguments stream in fragments |
 | `"required"` | at least one call | the answer is held to a JSON schema built from the definitions and converted to calls; each call arrives whole, in one delta |
 | a named function | exactly one call, to it | the same, with only that function allowed |
-| `"none"` | text, no call, no tool markup | the definitions stay in the prompt and the template's call-opening token is forbidden |
+| `"none"` | text, no call, no tool markup | no `tools` go to llama-server: the definitions are system text that says they cannot be called in this reply, the template's call-opening and call-closing tokens are forbidden, and a marker the model spells out anyway is taken out of the text |
 | `parallel_tool_calls: false` | at most one call | the runtime's switch; a second call the model makes anyway is left out |
 
 A forced choice always calls, with arguments that match the function's
