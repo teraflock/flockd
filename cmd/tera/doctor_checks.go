@@ -684,7 +684,7 @@ const doctorDateLayout = "2 Jan 2006"
 // client certificate good for.
 func checkEnrollment(_ context.Context, env *doctorEnv) doctorResult {
 	var f finding
-	loginHint := " (it asks for a claim code from " + consoleConnectURL + ")"
+	loginHint := " (it signs you in at " + consoleConnectURL + ")"
 	creds, err := env.enroll.Credentials()
 	switch {
 	case errors.Is(err, os.ErrNotExist):

@@ -559,7 +559,7 @@ func TestCheckEnrollment(t *testing.T) {
 				d.status.Enrolled = false
 			},
 			detail: []string{"This node is not enrolled, so the mesh sends it no work."},
-			remedy: []string{"Run `tera login`", "asks for a claim code from https://app.teraflock.com/connect"}},
+			remedy: []string{"Run `tera login`", "signs you in at https://app.teraflock.com/connect"}},
 		{name: "not enrolled, daemon down", want: doctorFail,
 			mutate: func(env *doctorEnv, d *stubDaemon) {
 				env.enroll = stubEnroll{err: fmt.Errorf("open creds: %w", os.ErrNotExist)}

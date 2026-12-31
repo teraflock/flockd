@@ -400,7 +400,7 @@ func cmdLogin() *cobra.Command {
 	var force bool
 	c := &cobra.Command{
 		Use:   "login",
-		Short: "Connect this node to your account with a claim code from the console",
+		Short: "Connect this node to your Teraflock account",
 		Long: `Connect this node to your Teraflock account.
 
 With no flags, tera login opens the console (` + consoleConnectURL + `)
