@@ -89,6 +89,7 @@ func TestReasoningEffortFollowsProps(t *testing.T) {
 		{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceAuto, Parallel: true},
 		{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceNone},
 		{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceRequired},
+		{Definitions: []rt.ToolDefinition{weatherTool}, Choice: rt.ToolChoiceNamed, Name: "get_weather"},
 	} {
 		s := newToolServer(t)
 		s.template, s.caps = qwen4Template, qwen4Caps
@@ -106,13 +107,19 @@ func TestReasoningEffortFollowsProps(t *testing.T) {
 				t.Errorf("tools %v, effort %q: chat_template_kwargs = %s, want %s", tools != nil, effort, got, kw)
 			}
 		}
-		// The model's default sends nothing.
+		// The model's default sends nothing, except under a forced choice,
+		// which defaults to no reasoning.
 		ts, err := inst.Complete(context.Background(), chatReq(tools, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = ts.Close()
-		if _, sent := s.last(t)["chat_template_kwargs"]; sent {
+		got, sent := s.last(t)["chat_template_kwargs"]
+		if tools.Forced() {
+			if b, _ := json.Marshal(got); string(b) != want[rt.ReasoningNone] {
+				t.Errorf("forced choice, no effort: chat_template_kwargs = %s, want %s", b, want[rt.ReasoningNone])
+			}
+		} else if sent {
 			t.Errorf("tools %v: default effort sent chat_template_kwargs", tools != nil)
 		}
 		if s.props != 1 {

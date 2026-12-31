@@ -619,7 +619,8 @@ func TestToolsWithResponseFormatIsRefused(t *testing.T) {
 	}
 }
 
-// flockd#82: reasoning is steered the way it always was, never with
+// flockd#82: reasoning is steered the way it always was (a forced choice
+// that names no effort defaults to none), never with
 // thinking_budget_tokens (which makes auto call tools it should not) or a
 // reasoning_effort of "none" in the template arguments (a template error
 // on qwen4).
@@ -640,7 +641,13 @@ func TestToolsLeaveReasoningControlsAsTheyWere(t *testing.T) {
 				t.Errorf("choice %d effort %q: thinking_budget_tokens sent", choice, effort)
 			}
 			got, _ := json.Marshal(body["chat_template_kwargs"])
-			want, _ := json.Marshal(templateKwargs(effort, toolSupport{}))
+			// A forced choice that names no effort is served without
+			// reasoning; everything else is as the request says.
+			served := effort
+			if served == "" && choice == rt.ToolChoiceRequired {
+				served = rt.ReasoningNone
+			}
+			want, _ := json.Marshal(templateKwargs(served, toolSupport{}))
 			if string(got) != string(want) {
 				t.Errorf("choice %d effort %q: chat_template_kwargs = %s, want %s", choice, effort, got, want)
 			}

@@ -612,6 +612,20 @@ type oaChatRequest struct {
 	LogitBias         [][2]any          `json:"logit_bias,omitempty"`
 }
 
+// effectiveReasoningEffort is the effort a request is served with. A
+// forced tool choice (required, or a named function) that does not say
+// defaults to none: the answer is a call whose shape is already fixed,
+// reasoning first only spends tokens and time, and a model that reasons
+// at length can use up the token cap before the call begins (qwen3.6 did
+// in certification). A request that names an effort keeps it. Decided by
+// Anderson 2026-12-31; other providers behave the same way.
+func effectiveReasoningEffort(req rt.CompletionRequest) string {
+	if req.Params.ReasoningEffort == "" && req.Tools.Forced() {
+		return rt.ReasoningNone
+	}
+	return req.Params.ReasoningEffort
+}
+
 // templateKwargs is the chat-template arguments for a reasoning effort.
 // A template uses the ones it knows; some refuse a value they do not
 // know, with a 500 for the whole request, so what is sent follows what
@@ -775,9 +789,9 @@ func (i *instance) generate(ctx context.Context, req rt.CompletionRequest) (rt.T
 		body.Prompt = req.Prompt
 	} else {
 		body.Messages = oaMessages(req.Messages)
-		if req.Params.ReasoningEffort != "" {
+		if effort := effectiveReasoningEffort(req); effort != "" {
 			// What the template takes was asked of the runtime at load.
-			body.ChatTemplateKwargs = templateKwargs(req.Params.ReasoningEffort, i.toolSupport(ctx))
+			body.ChatTemplateKwargs = templateKwargs(effort, i.toolSupport(ctx))
 		}
 	}
 	// Tools and structured output are chat's; a completion has neither.

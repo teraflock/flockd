@@ -158,6 +158,11 @@ A forced choice always calls, with arguments that match the function's
 call ends with `finish_reason: "length"` and the partial call. Ids are
 opaque and differ between runs. `response_format` constrains `content`
 only (reasoning is never constrained) and cannot be combined with `tools`.
+
+A forced tool choice (`"required"` or a named function) is served with
+reasoning off unless the request sets `reasoning_effort`: the answer is a
+call whose shape is fixed, and a model that reasons at length can use up
+`max_tokens` before the call begins.
 A schema may not use `not`, `patternProperties` or a remote `$ref` (400
 `unsupported_json_schema`); one the runtime cannot compile is a 400
 `invalid_json_schema` whose message starts `JSON schema error`. The full list of rules and error codes
