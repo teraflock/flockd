@@ -207,6 +207,10 @@ func (c *Coordinator) Session(stream grpc.BidiStreamingServer[tunnelv1.NodeMessa
 	}
 
 	sess := &session{stream: stream, kick: make(chan struct{})}
+	// The session can be found from here on, but nothing else is sent on it
+	// before the HelloAck: the node gives up on a session that opens with
+	// anything else.
+	sess.sendMu.Lock()
 	c.mu.Lock()
 	c.session = sess
 	c.hello = hello
@@ -214,14 +218,23 @@ func (c *Coordinator) Session(stream grpc.BidiStreamingServer[tunnelv1.NodeMessa
 	c.sessionUp = make(chan struct{})
 	c.mu.Unlock()
 	close(up)
+	defer func() {
+		c.mu.Lock()
+		if c.session == sess {
+			c.session = nil
+		}
+		c.mu.Unlock()
+	}()
 
-	if err := sess.send(&tunnelv1.CoordinatorMessage{Msg: &tunnelv1.CoordinatorMessage_HelloAck{
+	err = stream.Send(&tunnelv1.CoordinatorMessage{Msg: &tunnelv1.CoordinatorMessage_HelloAck{
 		HelloAck: &tunnelv1.HelloAck{
 			SessionId:                fmt.Sprintf("sess-%d", time.Now().UnixNano()),
 			HeartbeatIntervalSeconds: 0, // node default
 			MinSupportedVersion:      "0.0.1",
 		},
-	}}); err != nil {
+	}})
+	sess.sendMu.Unlock()
+	if err != nil {
 		return err
 	}
 
@@ -237,13 +250,6 @@ func (c *Coordinator) Session(stream grpc.BidiStreamingServer[tunnelv1.NodeMessa
 		}
 	}()
 
-	defer func() {
-		c.mu.Lock()
-		if c.session == sess {
-			c.session = nil
-		}
-		c.mu.Unlock()
-	}()
 	select {
 	case <-recvDone:
 		return nil
