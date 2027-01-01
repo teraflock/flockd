@@ -218,8 +218,9 @@ func healthyEnv(t *testing.T) (*doctorEnv, *stubDaemon) {
 			},
 			lanes: []string{"metal", "cpu"},
 		},
-		runtime: stubRuntime{sel: llamacpp.Selection{BuildID: "llamacpp-b100-1", Accel: "metal", Reason: "preferred", Path: "/x/llama-server"}},
-		disk:    stubDisk{free: 200 << 30},
+		runtime:  stubRuntime{sel: llamacpp.Selection{BuildID: "llamacpp-b100-1", Accel: "metal", Reason: "preferred", Path: "/x/llama-server"}},
+		disk:     stubDisk{free: 200 << 30},
+		requests: &stubRequests{},
 	}
 	return env, d
 }
@@ -1074,7 +1075,7 @@ func TestDoctorDeadNode(t *testing.T) {
 	results := runDoctor(context.Background(), env, doctorChecks())
 	want := map[string]doctorStatus{
 		"install": doctorPass, "service": doctorFail, "daemon": doctorFail, "enrollment": doctorFail,
-		"mesh": doctorFail, "runtime": doctorFail, "models": doctorSkip, "update": doctorSkip,
+		"mesh": doctorFail, "runtime": doctorFail, "models": doctorSkip, "requests": doctorSkip, "update": doctorSkip,
 	}
 	for _, r := range results {
 		if r.Status != want[r.ID] {

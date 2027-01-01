@@ -30,6 +30,7 @@ import (
 	"github.com/teraflock/flockd/internal/runtime/llamacpp"
 	"github.com/teraflock/flockd/internal/svc"
 	typesv1 "github.com/teraflock/proto/gen/go/flock/types/v1"
+	"golang.org/x/sys/cpu"
 )
 
 // newDoctorEnv wires the checks to this machine.
@@ -88,11 +89,17 @@ func newDoctorEnv(cmd *cobra.Command) *doctorEnv {
 		hardware:      hostHardware{dataDir: dd},
 		runtime:       manifestRuntime{cfg: cfg, log: quiet},
 		disk:          hostDisk{},
+		runner:        execRunner{},
+		ports:         hostPorts{},
+		skew:          httpClock{url: cfg.Runtime.ArtifactManifestURL},
+		proxy:         hostProxy{},
+		avx2:          cpu.X86.HasAVX2,
 	}
 	// client.New cannot fail for a well-formed base URL; with a malformed
 	// one the daemon check reports that no client exists.
 	if cl, err := client.New(client.Options{API: base, DataDir: dd, Token: flagToken}); err == nil {
 		env.daemon, env.tokenSource = cl, cl.TokenSource
+		env.requests = apiRequests{cl}
 	}
 	return env
 }

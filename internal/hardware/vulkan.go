@@ -86,6 +86,31 @@ func (p vulkanProbe) loaderPresent() bool {
 	return false
 }
 
+// VulkanFiles names the Vulkan loader and the driver manifests the probe
+// looks at on Linux, for a report. Both are empty when there are none.
+func VulkanFiles() (loader string, drivers []string) {
+	p := newLinuxVulkanProbe("/")
+	for _, d := range p.libDirs {
+		if !filepath.IsAbs(d) {
+			d = filepath.Join(p.root, d)
+		}
+		if f := filepath.Join(d, vulkanLoaderSO); loader == "" && fileExists(f) {
+			loader = f
+		}
+	}
+	for _, d := range p.icdDirs {
+		files, _ := filepath.Glob(filepath.Join(p.root, d, "*.json"))
+		sort.Strings(files)
+		drivers = append(drivers, files...)
+	}
+	return loader, drivers
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // icdManifest is the subset of a Vulkan ICD manifest the probe reads.
 type icdManifest struct {
 	ICD struct {

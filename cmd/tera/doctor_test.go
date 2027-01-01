@@ -292,7 +292,7 @@ func TestDoctorReportExitStatus(t *testing.T) {
 	} {
 		for _, asJSON := range []bool{false, true} {
 			var b bytes.Buffer
-			err := doctorReport(context.Background(), &doctorEnv{teraVersion: "t", dataDir: "/d"}, tc.checks, &b, asJSON, doctorLook{})
+			_, err := doctorReport(context.Background(), &doctorEnv{teraVersion: "t", dataDir: "/d"}, tc.checks, &b, asJSON, doctorLook{})
 			if (err != nil) != tc.wantFail || (err != nil && !errors.Is(err, errDoctorFailed)) {
 				t.Errorf("%s (json=%v): err = %v, want failure %v", tc.name, asJSON, err, tc.wantFail)
 			}
@@ -318,11 +318,11 @@ func TestDoctorChecksListIsStable(t *testing.T) {
 	var ids []string
 	for _, c := range doctorChecks() {
 		ids = append(ids, c.id)
-		if c.title == "" || c.run == nil || c.timeout <= 0 || c.timeout > 20*time.Second {
+		if c.title == "" || c.run == nil || c.timeout <= 0 || c.timeout > time.Minute {
 			t.Errorf("check %q: title %q, timeout %s", c.id, c.title, c.timeout)
 		}
 	}
-	if got, want := strings.Join(ids, ","), "install,service,daemon,enrollment,mesh,runtime,models,update"; got != want {
+	if got, want := strings.Join(ids, ","), "install,service,daemon,enrollment,mesh,runtime,models,requests,update"; got != want {
 		t.Fatalf("checks = %s, want %s (ids and order are part of the --json contract)", got, want)
 	}
 }

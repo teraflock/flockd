@@ -143,6 +143,13 @@ type doctorEnv struct {
 	hardware doctorHardware
 	runtime  doctorRuntime
 	disk     doctorDisk
+	runner   doctorRunner
+	requests doctorRequests
+	ports    doctorPort
+	skew     doctorClock
+	proxy    doctorProxy
+	// avx2: this CPU has AVX2 (amd64 only).
+	avx2 bool
 
 	daemonOnce sync.Once
 	daemonSnap *daemonSnapshot
@@ -536,6 +543,16 @@ func checkDaemon(ctx context.Context, env *doctorEnv) doctorResult {
 	}
 
 	r := readState(env, st)
+	if st.State == "starting" && env.logs != nil {
+		// A start that keeps failing looks the same as one in progress;
+		// the daemon logs each failed attempt with its reason.
+		if line := lastLineWith(env.logs.Tail(ctx), defaultModelRetry); line != "" {
+			r.text, r.remedy = "It cannot fetch or load its default model and keeps trying. The last attempt: "+line, "Read the daemon's log for the cause: "+env.logHint()+"."
+			if c, ok := bootCauseOf(env, line); ok {
+				r.text, r.remedy = "It is not serving yet, and keeps trying. "+c.text+": "+line, c.remedy
+			}
+		}
+	}
 	f.raise(r.status, r.remedy, "%s", r.text)
 
 	if st.Standalone {
@@ -584,6 +601,16 @@ func uptimeText(d time.Duration) string {
 func daemonDown(ctx context.Context, env *doctorEnv, err error, f *finding) {
 	var apiErr *client.APIError
 	var unreachable *client.UnreachableError
+	// Another program on the port explains every kind of wrong answer. A
+	// 401 can also be a flockd behind a forwarded port, so it keeps its
+	// own explanation below.
+	holder, port, stranger := env.portStranger(ctx)
+	if stranger && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized) {
+		f.raise(doctorFail,
+			"Stop "+holder.Name+", or move flockd to another port with local_api.listen in "+env.cfgPath+", then restart the node: "+env.restart()+".",
+			"Port %s is used by another program, %s (process %d), so flockd cannot open its local API there.", port, holder.Name, holder.PID)
+		return
+	}
 	switch {
 	case errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized:
 		source := env.tokenSource
@@ -597,6 +624,9 @@ func daemonDown(ctx context.Context, env *doctorEnv, err error, f *finding) {
 		f.raise(doctorFail,
 			"Point tera at the data directory flockd uses: "+env.cmd("--data-dir <dir> doctor")+" (or set FLOCKD_DATA_DIR).",
 			"%s The token is per install and lives in the daemon's data directory.", detail)
+		if stranger {
+			f.note("The program on port %s is %s (process %d).", port, holder.Name, holder.PID)
+		}
 		return
 	case errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound:
 		f.raise(doctorFail,
@@ -630,10 +660,15 @@ func daemonDown(ctx context.Context, env *doctorEnv, err error, f *finding) {
 		tail = env.logs.Tail(ctx)
 	}
 	lastErr := ""
+	var cause bootCause
 	if line := lastBrokenLine(tail); line != "" {
 		lastErr = " The last error in its log: " + line
+		cause, _ = bootCauseOf(env, line)
 	}
 	switch {
+	case svcState == svc.StatusRunning && cause.text != "":
+		f.raise(doctorFail, cause.remedy,
+			"The service is running but no daemon answers on %s: flockd is probably failing at start-up and being restarted. %s.%s", env.apiBase, cause.text, lastErr)
 	case svcState == svc.StatusRunning && lastErr != "":
 		f.raise(doctorFail,
 			"Read the daemon's log: "+env.logHint()+". After fixing the cause, run "+env.restart()+".",
@@ -642,6 +677,12 @@ func daemonDown(ctx context.Context, env *doctorEnv, err error, f *finding) {
 		f.raise(doctorWarn,
 			"Check again in a minute. If it stays this way, read the daemon's log: "+env.logHint()+".",
 			"The service is running but no daemon answers on %s yet. The local API opens once the default model is loaded, which can take a minute for a large model.", env.apiBase)
+	case cause.text != "":
+		// systemd stops retrying after a few failed starts, so a cause
+		// matters here too. The line may be old: starting it tells.
+		f.raise(doctorFail,
+			"Run "+env.cmd("up")+". If it stops again: "+lowerFirst(cause.remedy),
+			"No daemon answers on %s: flockd is not running. When it last failed: %s.%s", env.apiBase, lowerFirst(cause.text), lastErr)
 	default:
 		f.raise(doctorFail,
 			"Run "+env.cmd("up")+".",
@@ -907,6 +948,8 @@ func checkMesh(ctx context.Context, env *doctorEnv) doctorResult {
 	defer cancel()
 	st, text, remedy := readMesh(env, env.mesh.Probe(mctx, target))
 	f.raise(st, remedy, "%s", text)
+	checkProxy(ctx, env, &f)
+	checkClock(ctx, env, &f)
 
 	// Reaching the coordinator from here is not the daemon's own session.
 	// The status has no field for that, but the earnings do: the daemon
@@ -1071,6 +1114,7 @@ func checkRuntime(ctx context.Context, env *doctorEnv) doctorResult {
 
 	if sel.Accel == "" {
 		f.note("The node runs your own llama-server at %s (runtime.llama_server_path).", sel.Path)
+		checkRuntimeStarts(ctx, env, sel, &f)
 		return f.result()
 	}
 	have := "it is downloaded on the next start"
@@ -1078,6 +1122,7 @@ func checkRuntime(ctx context.Context, env *doctorEnv) doctorResult {
 		have = "it is already downloaded"
 	}
 	f.note("The pinned runtime manifest has a build for %s: %s (%s); %s.", platform, sel.BuildID, sel.Accel, have)
+	checkRuntimeStarts(ctx, env, sel, &f)
 	if isCPULane(sel.Accel) && hasGPULane {
 		f.raise(doctorWarn,
 			"Nothing to change on this machine: once a GPU build is published for "+platform+", the node uses it from its next restart.",
