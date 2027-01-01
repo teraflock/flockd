@@ -219,3 +219,17 @@ func TestVerifierMatchesRealCosignOutput(t *testing.T) {
 		t.Fatalf("embedded pin does not parse: %v", err)
 	}
 }
+
+// People check a release with the key in the README, so it has to be the key
+// releases are signed with, also after a rotation.
+func TestREADMECarriesTheReleaseKey(t *testing.T) {
+	readme, err := os.ReadFile("../../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A Windows checkout may have CRLF line ends.
+	text := strings.ReplaceAll(string(readme), "\r\n", "\n")
+	if !strings.Contains(text, strings.TrimSpace(embeddedRuntimeSigningKeyPEM)) {
+		t.Error("README.md \"Verifying a release\" does not show embeddedRuntimeSigningKeyPEM")
+	}
+}

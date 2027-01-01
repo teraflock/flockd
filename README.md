@@ -61,7 +61,9 @@ the CUDA one is published ([epic](https://github.com/teraflock/docs/issues/9)).
 
 Signing: on macOS the binaries and the installer package are Developer ID
 signed and notarized. The Windows binaries are not code-signed yet. Every
-release carries `checksums.txt`.
+release carries `checksums.txt`, signed with the Teraflock release key
+([how to check it](#verifying-a-release)).
+
 Joining the mesh needs an invite from [teraflock.ai](https://teraflock.ai) —
 then `tera login`, `tera up`, `tera dashboard`.
 
@@ -520,6 +522,31 @@ regenerates the management API from `api/openapi.yaml` first — never edit
 `make lint` installs and runs the lint policy CI gates on: revive with the
 strict `revive.toml` (a verbatim copy of control-plane's canonical one —
 change it there first), staticcheck, bodyclose + noctx, and govulncheck.
+
+### Verifying a release
+
+`checksums.txt` lists the SHA-256 of every archive and Linux package, and
+`checksums.txt.sigstore.json` is its signature (from 0.6.3 on). Save the
+Teraflock release key as `teraflock-release.pub`:
+
+```
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEW24PNaVshWhqlboDdqx0SjJJF5QG
+vl4fl1HGx8Aw+Zu6FsrrXVYveDsizVLBYJrujeIxnnblvIn6c04vx4iJVg==
+-----END PUBLIC KEY-----
+```
+
+Then, in the folder with the downloaded files, check the signature with
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and
+the files against the list:
+
+```sh
+cosign verify-blob --bundle checksums.txt.sigstore.json --key teraflock-release.pub checksums.txt
+sha256sum -c --ignore-missing checksums.txt   # macOS: shasum -a 256 -c --ignore-missing checksums.txt
+```
+
+The macOS installer package is not in the list. Apple's signature covers
+it: `pkgutil --check-signature teraflock_<version>_darwin_all.pkg`.
 
 ### Release signing
 
