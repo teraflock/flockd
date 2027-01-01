@@ -387,6 +387,9 @@ func cmdStatus() *cobra.Command {
 				fmt.Printf("  disk       %s models · %s · %s free%s\n             %s\n",
 					gb(st.Disk.ModelsBytes), budget, gb(st.Disk.FreeBytes), partial, styleDim.Render(st.Disk.Dir))
 			}
+			if line := certLine(&st, time.Now()); line != "" {
+				fmt.Printf("  mesh cert  %s\n", styleWarn.Render(line))
+			}
 			if line := updateLine(st.Update); line != "" {
 				fmt.Printf("  update     %s\n", styleWarn.Render(line))
 			}

@@ -88,6 +88,12 @@ func newHarness(t *testing.T, opts func(*tunnel.Options)) *harness {
 	if !coord.WaitForSession(5 * time.Second) {
 		t.Fatal("session never established")
 	}
+	// The coordinator knows the session before the node has read its ack.
+	for deadline := time.Now().Add(5 * time.Second); client.Sessions() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the node never finished the handshake")
+		}
+	}
 	return &harness{coord: coord, client: client, cancel: cancel}
 }
 

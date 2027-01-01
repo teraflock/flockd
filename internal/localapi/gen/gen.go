@@ -883,7 +883,7 @@ type Status struct {
 	// CertExpiresAt Client-certificate expiry; present when enrolled.
 	CertExpiresAt *time.Time `json:"cert_expires_at,omitempty"`
 
-	// CertRotationError Why the last due client-certificate rotation failed; absent when rotation is not due or succeeded. The node keeps serving on the current certificate and leaves the mesh when it expires unless a later restart rotates it or the node is re-enrolled.
+	// CertRotationError Why the last due client-certificate rotation failed; absent when rotation is not due or succeeded. The node keeps serving on the current certificate and tries again every hour; it leaves the mesh when the certificate expires unless one of those succeeds or the node is re-enrolled.
 	CertRotationError *string `json:"cert_rotation_error,omitempty"`
 	DefaultModel      string  `json:"default_model"`
 
