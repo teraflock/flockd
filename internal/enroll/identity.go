@@ -142,7 +142,7 @@ func Enroll(ctx context.Context, client tunnelv1.TunnelServiceClient, id *Identi
 }
 
 // RotationWindow is how long before expiry the daemon starts renewing the
-// client certificate (RotateIfNeeded).
+// client certificate (RotateIfNeeded), at start and every hour after.
 const RotationWindow = 7 * 24 * time.Hour
 
 // RotateIfNeeded re-enrolls when the client cert is within RotationWindow
@@ -157,7 +157,9 @@ func RotateIfNeeded(ctx context.Context, client tunnelv1.TunnelServiceClient, id
 	return Enroll(ctx, client, id, "rotate:"+creds.NodeID, "", prof, dataDir)
 }
 
-// SaveCredentials persists creds with 0600.
+// SaveCredentials persists creds with 0600. The file is replaced whole: a
+// renewal runs unattended, and a write cut short (full disk, power loss)
+// must leave the credentials that still work.
 func SaveCredentials(dataDir string, c *Credentials) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("enroll: mkdir credentials dir: %w", err)
@@ -175,7 +177,13 @@ func SaveCredentials(dataDir string, c *Credentials) error {
 		Headers: map[string]string{"Expires": c.CertExpiresAt.UTC().Format(time.RFC3339)},
 	})...)
 	path := filepath.Join(dataDir, credsFile)
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("enroll: write credentials: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("enroll: write credentials: %w", err)
 	}
 	return nil

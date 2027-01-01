@@ -532,7 +532,7 @@ export interface components {
              * @description Client-certificate expiry; present when enrolled.
              */
             cert_expires_at?: string;
-            /** @description Why the last due client-certificate rotation failed; absent when rotation is not due or succeeded. The node keeps serving on the current certificate and leaves the mesh when it expires unless a later restart rotates it or the node is re-enrolled. */
+            /** @description Why the last due client-certificate rotation failed; absent when rotation is not due or succeeded. The node keeps serving on the current certificate and tries again every hour; it leaves the mesh when the certificate expires unless one of those succeeds or the node is re-enrolled. */
             cert_rotation_error?: string;
             /** @description serving | starting | idle | no-model | yielded | paused-battery | paused-thermal | outside-schedule. `starting`: the default model is still being fetched or loaded; `idle`: nothing loaded but models are on disk (a placement or request loads one); `no-model`: nothing loaded and nothing on disk. */
             state: string;

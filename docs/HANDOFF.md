@@ -130,9 +130,11 @@ proves the end-to-end standalone path.
   session dial; within 7 days of the 30-day cert's expiry it calls
   `enroll.RotateIfNeeded`, which re-enrolls over the server-authenticated
   bootstrap dial with the `rotate:<nodeID>` sentinel (possession of the
-  node key is the credential, no claim code). A failed rotation keeps the
-  current cert and retries on the next start; it never takes the node
-  down. The coordinator side (`rotateCert`) is live on the hosted mesh.
+  node key is the credential, no claim code). While the daemon runs,
+  `certKeeper` makes the same check every hour (flockd#71) and hands the
+  tunnel its certificate per session, so a renewal interrupts nothing; an
+  expired cert is also renewed before a reconnect. A failed rotation keeps
+  the current cert and is retried; it never takes the node down. The coordinator side (`rotateCert`) is live on the hosted mesh.
 
 ## TODO for the next developer (rough priority)
 

@@ -761,12 +761,12 @@ func checkEnrollment(_ context.Context, env *doctorEnv) doctorResult {
 		f.note("Enrolled, with node id %s. The certificate's expiry date could not be read.", creds.NodeID)
 	case left <= 0:
 		f.raise(doctorFail,
-			"Claim the node again: "+env.cmd("login --force")+loginHint+".",
+			"Restart the node so it renews the certificate: "+env.restart()+". If that fails, claim the node again: "+env.cmd("login --force")+loginHint+".",
 			"Enrolled, with node id %s, but its client certificate expired on %s, so the mesh refuses it.", creds.NodeID, when)
 	case left <= enroll.RotationWindow:
 		f.raise(doctorWarn,
 			"Restart the node so it renews the certificate: "+env.restart()+". If the renewal keeps failing, claim the node again with "+env.cmd("login --force")+".",
-			"Enrolled, with node id %s. Its client certificate expires in %s (%s). The daemon renews it when it starts during the last %d days, and that has not happened yet.",
+			"Enrolled, with node id %s. Its client certificate expires in %s (%s). The daemon renews it during the last %d days, trying every hour, and that has not happened yet.",
 			creds.NodeID, humanSpan(left), when, int(enroll.RotationWindow.Hours()/24))
 	default:
 		f.note("Enrolled, with node id %s. Its client certificate is valid until %s (%s left).", creds.NodeID, when, humanSpan(left))

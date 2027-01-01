@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
+	"github.com/teraflock/flockd/internal/enroll"
 	"github.com/teraflock/flockd/internal/localapi/client"
 	"github.com/teraflock/flockd/internal/localapi/gen"
 )
@@ -656,7 +657,9 @@ func (m *dashModel) meshPanel(now time.Time) string {
 	if st.Enrolled && st.CertExpiresAt != nil {
 		left := st.CertExpiresAt.Sub(now)
 		cert := fmt.Sprintf("cert expires in %s", humanDays(left))
-		if left < 7*24*time.Hour {
+		if st.CertRotationError != nil && *st.CertRotationError != "" {
+			cert = dashAmber.Render(cert + " · renewal failing")
+		} else if left < enroll.RotationWindow {
 			cert = dashAmber.Render(cert + " · rotation due")
 		} else {
 			cert = dashLabel.Render(cert)

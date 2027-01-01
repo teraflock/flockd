@@ -535,12 +535,12 @@ func TestCheckEnrollment(t *testing.T) {
 			detail: []string{"Enrolled, with node id node-abc.", "valid until 16 Dec 2026 (21 days left)"}},
 		{name: "one second outside the rotation window", want: doctorPass, mutate: expiresIn(7*day + time.Second)},
 		{name: "exactly at the rotation window", want: doctorWarn, mutate: expiresIn(7 * day),
-			detail: []string{"expires in 7 days", "renews it when it starts during the last 7 days"},
+			detail: []string{"expires in 7 days", "renews it during the last 7 days, trying every hour"},
 			remedy: []string{"`tera down`, then `tera up`", "`tera login --force`"}},
 		{name: "hours left", want: doctorWarn, mutate: expiresIn(5 * time.Hour), detail: []string{"expires in 5 hours"}},
 		{name: "expired", want: doctorFail, mutate: expiresIn(-time.Hour),
 			detail: []string{"client certificate expired on 25 Nov 2026", "the mesh refuses it"},
-			remedy: []string{"`tera login --force`", "https://app.teraflock.com/connect"}},
+			remedy: []string{"`tera down`, then `tera up`", "`tera login --force`", "https://app.teraflock.com/connect"}},
 		{name: "the certificate's own date wins over the recorded one", want: doctorFail,
 			mutate: func(env *doctorEnv, _ *stubDaemon) {
 				env.enroll = stubEnroll{creds: &enroll.Credentials{

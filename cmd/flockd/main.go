@@ -508,15 +508,25 @@ func run() error {
 	// may announce. Unenrolled daemons serve locally under the fingerprint.
 	nodeID := identity.Fingerprint()
 	mesh := &meshRunner{}
+	keeper := &certKeeper{
+		dataDir: cfg.DataDir, mesh: mesh, log: log,
+		rotate: func(ctx context.Context, creds *enroll.Credentials) (*enroll.Credentials, error) {
+			return rotateIfNeeded(ctx, cfg, identity, creds, hw, log)
+		},
+		dialer: func(creds *enroll.Credentials) (tunnel.Dialer, error) {
+			return meshDialer(cfg, identity, creds)
+		},
+	}
 	// connectLocked (re)starts the tunnel client for creds; the previous
 	// client, if any, is stopped first. Callers hold mesh.mu.
 	connectLocked := func(creds *enroll.Credentials) error {
-		dialer, err := meshDialer(cfg, identity, creds)
-		if err != nil {
+		// The client dials through keeper, which builds this again for each
+		// session; here it only catches unusable credentials now.
+		if _, err := meshDialer(cfg, identity, creds); err != nil {
 			return err
 		}
 		tctx, cancel := context.WithCancel(ctx)
-		client, err := startTunnel(tctx, cfg, dialer, cfg.Tunnel.CoordinatorAddr, creds.CoordinatorPubKey, creds.NodeID, identity, hw, gov, stats, eng, mgr, ops, asg, upd, &slotCap, log)
+		client, err := startTunnel(tctx, cfg, keeper, cfg.Tunnel.CoordinatorAddr, creds.CoordinatorPubKey, creds.NodeID, identity, hw, gov, stats, eng, mgr, ops, asg, upd, &slotCap, log)
 		if err != nil {
 			cancel()
 			return err
@@ -535,6 +545,7 @@ func run() error {
 		gov.SetEnrolled(true)
 		return nil
 	}
+	keeper.reconnectLocked = connectLocked
 
 	var enrollNow func(ctx context.Context, code string) error
 	var browserEnroll localapi.BrowserEnroller // nil interface in standalone mode
@@ -572,6 +583,7 @@ func run() error {
 		default:
 			log.Warn("node not enrolled: serving locally only", "hint", "run `tera login` to join the mesh, use the desktop app, or start with --standalone")
 		}
+		go keeper.run(ctx)
 
 		// Enrollment over the API (POST /api/v1/enroll): enroll — or
 		// re-enroll, which the startup path can't do while old credentials
@@ -589,6 +601,11 @@ func run() error {
 				mesh.enrolling = false
 				mesh.mu.Unlock()
 			}()
+
+			// Not while a certificate renewal is under way: whichever wrote
+			// its credentials last would win.
+			keeper.mu.Lock()
+			defer keeper.mu.Unlock()
 
 			bd, err := bootstrapDialer(cfg, nil)
 			if err != nil {
@@ -797,6 +814,13 @@ type meshRunner struct {
 	// (surfaced in /api/v1/status as cert_rotation_error); nil once a
 	// rotation or re-enrollment lands fresh credentials.
 	rotationErr error
+}
+
+// credentials returns the current enrollment, nil when there is none.
+func (m *meshRunner) credentials() *enroll.Credentials {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.creds
 }
 
 // ledgerEarningsFrom maps the tunnel's cached snapshot onto the local
@@ -1100,19 +1124,20 @@ func ensureEnrolled(ctx context.Context, cfg config.Config, identity *enroll.Ide
 // rotateIfNeeded refreshes the client certificate when it is near expiry
 // (SPEC §6: 30-day certs, rotate in the last 7 days). Rotation reuses the
 // Enroll RPC over the bootstrap (server-auth) dial — possession of the node
-// key is the credential, not a claim code — so a failure here must never
-// take the node down: it keeps serving on the old cert and retries on the
-// next restart. That failure is returned (with the current credentials) so
-// it shows in status rather than only in the log: unattended, it ends with
-// the node dropping off the mesh when the cert expires.
+// key is the credential, not a claim code — so it also works after the cert
+// has expired, and a failure here must never take the node down: it keeps
+// serving on the old cert, and certKeeper tries again within the hour. That
+// failure is returned (with the current credentials) so it shows in status
+// rather than only in the log: if nothing changes, it ends with the node
+// dropping off the mesh when the cert expires.
 func rotateIfNeeded(ctx context.Context, cfg config.Config, identity *enroll.Identity, creds *enroll.Credentials, hw *typesv1.CapabilityProfile, log *slog.Logger) (*enroll.Credentials, error) {
-	if time.Until(creds.CertExpiresAt) > 7*24*time.Hour {
+	if time.Until(creds.CertExpiresAt) > enroll.RotationWindow {
 		return creds, nil
 	}
 	log.Info("client cert near expiry: rotating", "expires", creds.CertExpiresAt.Format(time.RFC3339))
 	fail := func(stage string, err error) (*enroll.Credentials, error) {
 		err = fmt.Errorf("cert rotation %s: %w", stage, err)
-		log.Error("cert rotation failed; keeping the current cert — the node leaves the mesh when it expires unless rotation succeeds at a later restart or the node is re-enrolled",
+		log.Error("cert rotation failed; keeping the current cert and trying again within the hour — the node leaves the mesh when it expires unless rotation succeeds or the node is re-enrolled",
 			"err", err, "expires", creds.CertExpiresAt.Format(time.RFC3339),
 			"hours_left", int(time.Until(creds.CertExpiresAt).Hours()),
 			"hint", "a self-hosted coordinator with a mesh-CA cert needs tunnel.ca_cert")

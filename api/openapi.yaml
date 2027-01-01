@@ -1061,8 +1061,9 @@ components:
           description: >
             Why the last due client-certificate rotation failed; absent when
             rotation is not due or succeeded. The node keeps serving on the
-            current certificate and leaves the mesh when it expires unless a
-            later restart rotates it or the node is re-enrolled.
+            current certificate and tries again every hour; it leaves the
+            mesh when the certificate expires unless one of those succeeds
+            or the node is re-enrolled.
         state:
           type: string
           description: >
