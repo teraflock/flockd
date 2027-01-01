@@ -274,7 +274,7 @@ Then watch it work:
 tera dashboard        # gorgeous terminal dashboard: tok/s sparkline, earnings ticker
 tera dashboard --web  # browser dashboard (prints the auth token to paste)
 tera status           # one-shot status
-tera doctor           # why is this node not serving? read-only checks, each with its fix
+tera doctor           # why is this node not serving? checks that change nothing, each with its fix
 tera logs -f          # follow the daemon's log ring (same source as the dashboards)
 tera chat             # streaming REPL against the node's own model (SSH boxes, headless nodes)
 echo "hi" | tera chat -m <id>   # one-shot: answers once and exits (scriptable)
@@ -348,28 +348,48 @@ hand:
    the daemon says it is doing. A node that is paused because you are at
    the keyboard, on battery or outside its schedule is working as
    configured; the line says so and names the `tera limits` flag that
-   changes it.
+   changes it. A node that stays at "starting" or does not come up gets the
+   reason: another program on the port (by name), a refused claim code, a
+   full disk, a runtime that does not start.
 4. **Enrollment**: the node is claimed, as which node, and when its client
    certificate expires.
-5. **Mesh**: DNS, TCP and a TLS handshake to the coordinator, and whether
-   the running daemon's own session looks alive.
+5. **Mesh**: DNS, TCP and a TLS handshake to the coordinator, whether
+   the running daemon's own session looks alive, whether this machine's
+   clock is right, and which proxy the service uses.
 6. **Hardware and runtime**: the CPU, memory and GPUs as detected, the
    accelerator lanes in order of preference, and which llama-server build
-   the pinned manifest has for this machine.
+   the pinned manifest has for this machine. When that build is already
+   downloaded, doctor starts it for a moment: a build that cannot run here
+   (an OS that is too old, a CPU without AVX2, a missing library) or finds
+   no GPU (an old driver) fails the check with the reason.
 7. **Models**: the default model, what is loaded, and free disk space.
-8. **Update**: whether a newer `flockd` is out, or required by the mesh.
+8. **Requests**: one small request to each kind of model that is loaded
+   (chat, embedding, decision, speech, image). It loads and downloads
+   nothing; the kinds it did not try are named.
+9. **Update**: whether a newer `flockd` is out, or required by the mesh.
 
 ```sh
 tera doctor          # the report; exit status 1 when a check failed
 tera doctor --json   # the same as an array of {id, title, status, detail, remedy}
+tera doctor --bundle # also write a zip file to send along when you ask for help
 ```
 
-`tera doctor` only reads. It installs nothing, restarts nothing and writes
-no configuration. Its network traffic is the runtime manifest and one TLS
-handshake with the coordinator, to which it presents no certificate: the
-node key is never opened. A check that does not apply (the mesh check on a
+`tera doctor` changes nothing. It installs nothing, restarts nothing and
+writes no configuration. Its network traffic is the runtime manifest, the
+date of the server that holds it, and one TLS handshake with the
+coordinator, to which it presents no certificate: the node key is never
+opened. A check that does not apply (the mesh check on a
 standalone node, the update check while the daemon is down) is reported as
 skipped, with the reason. Warnings leave the exit status at 0.
+
+`--bundle` writes `teraflock-doctor-<time>.zip` in the current directory
+(`-o <file>` chooses another place). It holds the report, the end of the
+daemon's log, `config.toml` and `limits.toml`, the list of models, the
+service definition, and facts about the OS, CPU, GPU and drivers. It works
+while the daemon is down. The node key, the certificate, the local API
+token and claim codes are never added; tokens, passwords and keys are
+removed from every file, and your home directory is written as `~`. The
+node id is in it. Look through it before you send it to anyone.
 
 If `tera` is not on your PATH, run it by its full path. The desktop app
 installs `tera` and `flockd` in `~/.teraflock/bin`, which is not on PATH,

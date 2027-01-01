@@ -59,6 +59,8 @@ const taskName = "flockd"
 
 func newPlatformManager() Manager { return &taskManager{} }
 
+func definitionPath() (string, error) { return (&taskManager{}).definitionPath() }
+
 // taskManager manages the per-user logon task.
 type taskManager struct{}
 

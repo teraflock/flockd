@@ -15,6 +15,8 @@ const launchdLabel = "dev.teraflock.flockd"
 
 func newPlatformManager() Manager { return &launchdManager{} }
 
+func definitionPath() (string, error) { return (&launchdManager{}).plistPath() }
+
 // launchdManager manages a per-user LaunchAgent (no root needed; the
 // daemon serves loopback only).
 type launchdManager struct{}

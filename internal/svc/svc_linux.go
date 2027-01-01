@@ -30,6 +30,8 @@ func (o Options) info(msg string) {
 
 func newPlatformManager() Manager { return &systemdManager{} }
 
+func definitionPath() (string, error) { return (&systemdManager{}).unitPath() }
+
 // systemdManager manages a user-level systemd unit
 // (~/.config/systemd/user/flockd.service).
 type systemdManager struct{}

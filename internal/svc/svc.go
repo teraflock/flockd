@@ -46,3 +46,8 @@ var ErrUnsupported = errors.New("svc: service management not implemented on this
 
 // NewManager returns the manager for the current OS (svc_*.go).
 func NewManager() Manager { return newPlatformManager() }
+
+// DefinitionPath is where Install keeps the service's definition: the
+// launchd plist, the systemd unit, or the copy of the Task Scheduler XML.
+// The file exists only once the service was installed.
+func DefinitionPath() (string, error) { return definitionPath() }

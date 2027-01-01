@@ -228,6 +228,22 @@ func (c *Client) ChatStream(ctx context.Context, req ChatRequest, fn func(Delta)
 	return res, nil
 }
 
+// PostV1 sends one JSON request to an OpenAI-compatible route and returns
+// the whole answer: JSON, or the sound of /v1/audio/speech. It has no
+// deadline of its own; bound it with ctx.
+func (c *Client) PostV1(ctx context.Context, path string, body any) ([]byte, error) {
+	resp, err := c.postV1(ctx, c.long, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return raw, c.Check(resp.StatusCode, raw)
+}
+
 func (c *Client) postV1(ctx context.Context, hc *http.Client, path string, body any) (*http.Response, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {

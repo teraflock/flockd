@@ -3,15 +3,19 @@ package main
 // `tera doctor`: a fixed list of read-only checks that says, in the order
 // an operator would debug it, why a node is or is not serving. The command
 // changes nothing on the machine: it reads files, asks the service manager
-// and the local API for their state, fetches the runtime manifest and
-// opens one TLS connection to the coordinator without presenting the
-// node's certificate.
+// and the local API for their state, fetches the runtime manifest, opens
+// one TLS connection to the coordinator without presenting the node's
+// certificate, starts the runtime binary for a moment, and sends one small
+// request to each kind of model that is already loaded.
 //
 // The pieces: this file holds the result type, the runner (one goroutine
 // per check, each with its own timeout and panic guard) and the two
 // renderers; doctor_checks.go holds the checks, written against the small
 // interfaces of doctorEnv so they run under test with fakes;
 // doctor_probe.go is the production side of those interfaces.
+// doctor_runtime.go, doctor_requests.go and doctor_cause.go hold the checks
+// that run something, with their production side; doctor_bundle.go and
+// doctor_redact.go write --bundle.
 
 import (
 	"context"
@@ -20,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -61,16 +66,18 @@ type doctorCheck struct {
 
 // doctorChecks is the list, in the order an operator would debug a node
 // that is not serving: is it installed, is it started, does it answer, is
-// it on the mesh, can it run a model, does it have one, is it current.
+// it on the mesh, can it run a model, does it have one, does that answer,
+// is it current.
 func doctorChecks() []doctorCheck {
 	return []doctorCheck{
 		{"install", "Install", 8 * time.Second, checkInstall},
 		{"service", "Service", 16 * time.Second, checkService},
 		{"daemon", "Daemon", 16 * time.Second, checkDaemon},
 		{"enrollment", "Enrollment", 12 * time.Second, checkEnrollment},
-		{"mesh", "Mesh", 16 * time.Second, checkMesh},
-		{"runtime", "Hardware and runtime", 18 * time.Second, checkRuntime},
+		{"mesh", "Mesh", 24 * time.Second, checkMesh},
+		{"runtime", "Hardware and runtime", 58 * time.Second, checkRuntime},
 		{"models", "Models", 14 * time.Second, checkModels},
+		{"requests", "Requests", 58 * time.Second, checkRequests},
 		{"update", "Update", 12 * time.Second, checkUpdate},
 	}
 }
@@ -87,18 +94,29 @@ const doctorIssuesURL = "https://github.com/teraflock/flockd/issues"
 var errDoctorFailed = errors.New("doctor: at least one check failed")
 
 func cmdDoctor() *cobra.Command {
-	var asJSON bool
+	var (
+		asJSON, bundle bool
+		output         string
+	)
 	c := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check why this node is or is not serving (read-only; changes nothing)",
 		Long: `Run a fixed list of checks and print one line for each: pass, warning or
 fail, with a plain explanation and, when something is wrong, the command
 that fixes it. In order: the install, the service, the daemon, enrollment,
-the connection to the mesh, hardware and runtime, models, and updates.
+the connection to the mesh, hardware and runtime, models, one request per
+kind of loaded model, and updates.
 
-tera doctor only reads. It installs nothing, restarts nothing and writes no
-configuration; the network traffic is the runtime manifest and one TLS
-handshake with the coordinator, without the node's certificate.
+tera doctor changes nothing. It installs nothing, restarts nothing, loads no
+model and writes no configuration. It starts the downloaded llama-server for
+a moment to see that it runs, and sends one small request to each kind of
+model that is already loaded. Its network traffic is the runtime manifest,
+the date of the server that holds it, and one TLS handshake with the
+coordinator, without the node's certificate.
+
+--bundle also writes one zip file with the report, the daemon's log, the
+configuration and facts about this machine, to send along when you ask for
+help. Keys, tokens, passwords and claim codes are left out.
 
 Exit status is 0 when no check failed (warnings allowed) and 1 otherwise.
 --json prints the same results as a stable array of
@@ -106,28 +124,55 @@ Exit status is 0 when no check failed (warnings allowed) and 1 otherwise.
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
-			return doctorReport(cmd.Context(), newDoctorEnv(cmd), doctorChecks(), out, asJSON, doctorLookFor(out))
+			env := newDoctorEnv(cmd)
+			results, err := doctorReport(cmd.Context(), env, doctorChecks(), out, asJSON, doctorLookFor(out))
+			if !bundle && output == "" || err != nil && !errors.Is(err, errDoctorFailed) {
+				return err
+			}
+			if output == "" {
+				output = bundleName(time.Now())
+			}
+			// With --json, stdout stays one JSON document.
+			say := out
+			if asJSON {
+				say = cmd.ErrOrStderr()
+			}
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			size, berr := saveBundle(ctx, env, results, hostBundleSources(), output)
+			if berr != nil {
+				return berr
+			}
+			if abs, aerr := filepath.Abs(output); aerr == nil {
+				output = abs
+			}
+			fmt.Fprintf(say, "\nWrote %s (%d KB). Keys, tokens and claim codes are left out; please look through it before you send it.\n", output, (size+1023)/1024)
+			return err
 		},
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "print the results as a JSON array instead of text")
+	c.Flags().BoolVar(&bundle, "bundle", false, "also write a zip file with the report, the log and the configuration, without secrets")
+	c.Flags().StringVarP(&output, "output", "o", "", "where --bundle writes (default: teraflock-doctor-<time>.zip in this directory)")
 	return c
 }
 
 // doctorReport runs the checks, prints the report in the asked form and
-// returns errDoctorFailed when a check failed.
-func doctorReport(ctx context.Context, env *doctorEnv, checks []doctorCheck, out io.Writer, asJSON bool, look doctorLook) error {
+// returns the results, with errDoctorFailed when a check failed.
+func doctorReport(ctx context.Context, env *doctorEnv, checks []doctorCheck, out io.Writer, asJSON bool, look doctorLook) ([]doctorResult, error) {
 	results := runDoctor(ctx, env, checks)
 	if asJSON {
 		if err := renderDoctorJSON(out, results); err != nil {
-			return err
+			return results, err
 		}
 	} else {
 		renderDoctor(out, env.headline(), results, look)
 	}
 	if doctorFailed(results) {
-		return errDoctorFailed
+		return results, errDoctorFailed
 	}
-	return nil
+	return results, nil
 }
 
 // doctorLookFor picks the text form for a writer: styled and wrapped to
